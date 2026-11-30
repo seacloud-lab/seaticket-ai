@@ -61,7 +61,6 @@ class EventsValidator:
             project_uuid=project_uuid,
             source_type=source_type,
             record_id=record_id,
-            event_type=event_type,
             event=event,
             connection_id=connection_id,
             modified_time=modified_time,

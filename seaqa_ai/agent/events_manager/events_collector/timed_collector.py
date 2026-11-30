@@ -95,7 +95,6 @@ class TimedEventsCollector:
                 project_uuid=project_uuid,
                 source_type=SOURCE_TYPE_TICKET,
                 record_id=int(ticket_id),
-                event_type=event_type,
                 event={'type': event_type},
                 connection_id=None,
                 modified_time=now,

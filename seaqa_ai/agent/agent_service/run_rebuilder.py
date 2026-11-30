@@ -94,8 +94,7 @@ def rebuild_agent_task(project_uuid, run) -> AgentTask:
     if not source_type:
         raise ValueError('trigger_source.type is required.')
     connection_id, record_id = _parse_source_id(trigger_source.get('id'))
-    event_type = event.get('type')
-    if not event_type:
+    if not event.get('type'):
         raise ValueError('Run event is missing type.')
 
     received_at = parse_datetime(run.get('started_at')) or datetime.now(timezone.utc)
@@ -103,7 +102,6 @@ def rebuild_agent_task(project_uuid, run) -> AgentTask:
         project_uuid=project_uuid,
         source_type=source_type,
         record_id=record_id,
-        event_type=event_type,
         event=event,
         connection_id=connection_id,
         modified_time=None,

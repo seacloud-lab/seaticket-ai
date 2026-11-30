@@ -119,7 +119,6 @@ class TaskManager:
             project_uuid=trigger.project_uuid,
             source_type=trigger.source_type,
             record_id=trigger.record_id,
-            event_type=event['type'],
             event=normalized_event,
             connection_id=trigger.connection_id,
             modified_time=trigger.modified_time,

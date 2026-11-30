@@ -10,11 +10,14 @@ class AgentEvent:
     project_uuid: str
     source_type: str
     record_id: int
-    event_type: str
     event: dict[str, Any]
     connection_id: int | None
     modified_time: datetime | None
     received_at: datetime
+
+    @property
+    def event_type(self) -> str:
+        return self.event['type']
 
 
 @dataclass(frozen=True)
