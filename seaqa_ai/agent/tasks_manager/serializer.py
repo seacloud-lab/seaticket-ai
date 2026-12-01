@@ -42,7 +42,6 @@ class AgentTaskSerializer:
             project_uuid=data['project_uuid'],
             source_type=trigger['source_type'],
             record_id=int(trigger['record_id']),
-            event_type=trigger['event']['type'],
             event=dict(trigger['event']),
             connection_id=trigger.get('connection_id'),
             modified_time=cls._parse_datetime(trigger.get('modified_time')),
