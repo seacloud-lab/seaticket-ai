@@ -10,7 +10,11 @@ from seaqa_ai import config
 from seaqa_ai.agent.models import AgentTask
 from seaqa_ai.agent.tasks_manager.constants import AGENT_TASK_SCHEMA_VERSION
 
-from .constants import EVENT_TYPE_GITHUB_ISSUE_COMMENT_ADDED, TASK_COMPLETION_EVENT_SPECS
+from .constants import (
+    EVENT_TYPE_EMAIL_MESSAGE_SENT,
+    EVENT_TYPE_GITHUB_ISSUE_COMMENT_ADDED,
+    TASK_COMPLETION_EVENT_SPECS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -98,4 +102,7 @@ class EventsManager:
             new_values = event.event.get('new_value') or {}
             author = str(new_values.get('author') or '').strip().lower()
             return not author.endswith('[bot]')
+        if event.event_type == EVENT_TYPE_EMAIL_MESSAGE_SENT:
+            # Sent mail is logged on the ticket only; it must not trigger the agent.
+            return False
         return True
