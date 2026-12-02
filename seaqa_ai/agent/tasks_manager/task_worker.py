@@ -6,7 +6,8 @@ from redis.exceptions import ConnectionError as NoMQAvailable, ResponseError, Ti
 
 from seaqa_ai.agent.agent_service import AgentService
 from seaqa_ai.db.models import ProjectConnection
-from seaqa_ai.utils import uuid_str_to_32_chars
+from seaqa_ai.seadb_models import SchemaTables
+from seaqa_ai.utils import now_iso, uuid_str_to_32_chars
 from seaqa_ai.utils.constants import ConnectionType
 
 from .constants import AGENT_TASK_QUEUE_NAME, AGENT_TASK_SCHEMA_VERSION
@@ -14,6 +15,9 @@ from .serializer import AgentTaskSerializer
 
 
 logger = logging.getLogger(__name__)
+
+STALE_RUN_ERROR_MESSAGE = 'Interrupted by service restart'
+STALE_RUN_BATCH_SIZE = 10
 
 
 class AgentTaskWorker:
@@ -36,6 +40,10 @@ class AgentTaskWorker:
             return
 
         self._should_stop.clear()
+        self._fail_stale_running_runs()
+        if self._should_stop.is_set():
+            return
+
         self._threads = [
             threading.Thread(
                 target=self._consume_loop,
@@ -54,6 +62,61 @@ class AgentTaskWorker:
             thread.join(timeout=2)
         self._threads = []
         logger.info('Agent task worker stopped')
+
+    def _fail_stale_running_runs(self, started_before: str | None = None) -> int:
+        """Mark leftover 'running' agent_runs started before startup as 'failed'."""
+        runs_table = SchemaTables.AGENT_RUNS.table_name()
+        cutoff = started_before or now_iso()
+        sql = (
+            f"SELECT `_pk` FROM `{runs_table}` "
+            f"WHERE `status` = 'running' AND `started_at` < '{cutoff}' "
+            f"LIMIT 0, {STALE_RUN_BATCH_SIZE}"
+        )
+        total_updated = 0
+        for project in self._app.seaqa_db.get_all_projects():
+            if self._should_stop.is_set():
+                break
+            project_uuid = project.get('uuid') if isinstance(project, dict) else None
+            if not project_uuid:
+                continue
+            try:
+                while True:
+                    result = self._app.seadb_service.query_rows(project_uuid, sql) or {}
+                    rows = result.get('results') or []
+                    pks = [int(row['_pk']) for row in rows if row.get('_pk') is not None]
+                    if not pks:
+                        break
+                    finished_at = now_iso()
+                    updates = [
+                        {
+                            'pk': pk,
+                            'row': {
+                                'status': 'failed',
+                                'finished_at': finished_at,
+                                'error_message': STALE_RUN_ERROR_MESSAGE,
+                                'suggestions_status': 'failed',
+                            },
+                        }
+                        for pk in pks
+                    ]
+                    self._app.seadb_service.update_rows(project_uuid, runs_table, updates)
+                    total_updated += len(pks)
+                    logger.warning(
+                        'Marked %d stale running agent run(s) as failed on startup: '
+                        'project=%s run_ids=%s',
+                        len(pks),
+                        project_uuid,
+                        pks,
+                    )
+                    if len(rows) < STALE_RUN_BATCH_SIZE:
+                        break
+            except Exception:
+                logger.warning(
+                    'Failed to clean stale running agent runs for project %s',
+                    project_uuid,
+                    exc_info=True,
+                )
+        return total_updated
 
     def _consume_loop(self) -> None:
         while not self._should_stop.is_set():
