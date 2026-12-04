@@ -3,8 +3,9 @@ import jwt
 import json
 from flask import Flask, request, Response, stream_with_context
 from seaqa_ai import config
-from seaqa_ai.utils import chunk_text, gen_record_hash
-from seaqa_ai.services.chat_service import StreamingChat, SyncChat
+from seaqa_ai.utils import chunk_text, gen_record_hash, uuid_str_to_32_chars
+from seaqa_ai.utils.constants import AIScenario, ConnectionType, ExtraSourceType, LLMCallPurpose
+from seaqa_ai.db.models import ProjectConnection
 from seaqa_ai.skills.loader import (
     load_builtin_skill_summaries_map,
     load_builtin_skill,
@@ -577,3 +578,88 @@ def analyze_knowledge_gaps():
         return {'error_msg': 'Analysis service is stopping.'}, 503
 
     return result, 200
+
+
+@flask_app.route('/internal/eval/search', methods=['POST'])
+def eval_search_api():
+    is_valid = check_auth_token(request)
+    if not is_valid:
+        return {'error_msg': 'Permission denied'}, 403
+
+    try:
+        data = json.loads(request.data)
+    except Exception as e:
+        logger.exception(e)
+        return {'error_msg': 'Bad request.'}, 400
+
+    query = str(data.get('query') or '').strip()
+    project_uuid = str(data.get('project_uuid') or '').strip()
+    search_scope = str(data.get('search_scope') or 'all').strip().lower()
+    connection_ids = data.get('connection_ids')
+    extra_sources = data.get('extra_sources')
+    org_id = data.get('org_id')
+    scenario = data.get('scenario', AIScenario.EVALUATION.value)
+    try:
+        limit = int(data.get('limit', 5))
+    except (TypeError, ValueError):
+        limit = 5
+
+    if not query:
+        return {'error_msg': 'query invalid.'}, 400
+    if not project_uuid:
+        return {'error_msg': 'project_uuid invalid.'}, 400
+    if search_scope not in ('all', 'documents', 'issues', 'tasks'):
+        return {'error_msg': 'search_scope invalid.'}, 400
+
+    project_uuid_32 = uuid_str_to_32_chars(project_uuid)
+    if search_scope == 'documents':
+        allowed_conn_types = set(ConnectionType.get_document_connection_types())
+        default_extra = list(ExtraSourceType.get_document_extra_source_types())
+    elif search_scope == 'issues':
+        allowed_conn_types = set(ConnectionType.get_issue_connection_types())
+        default_extra = list(ExtraSourceType.get_issue_extra_source_types())
+    elif search_scope == 'tasks':
+        allowed_conn_types = set(ConnectionType.get_task_connection_types())
+        default_extra = list(ExtraSourceType.get_task_extra_source_types())
+    else:
+        allowed_conn_types = set(
+            ConnectionType.get_document_connection_types()
+            + ConnectionType.get_issue_connection_types()
+            + ConnectionType.get_task_connection_types()
+        )
+        default_extra = list(
+            ExtraSourceType.get_document_extra_source_types()
+            + ExtraSourceType.get_issue_extra_source_types()
+            + ExtraSourceType.get_task_extra_source_types()
+        )
+
+    if extra_sources is None:
+        resolved_extra_sources = default_extra
+    else:
+        resolved_extra_sources = [s for s in extra_sources if s in default_extra]
+
+    with flask_app.app.ai_services.db_session_class() as db_session:
+        if connection_ids is not None:
+            connections = ProjectConnection.get_connections_by_ids(
+                db_session, project_uuid_32, connection_ids
+            )
+            connections = [c for c in connections if c['type'] in allowed_conn_types]
+        else:
+            connections = ProjectConnection.get_connections_by_project_and_types(
+                db_session, project_uuid_32, allowed_conn_types
+            )
+
+    context = {
+        'project_uuid': project_uuid,
+        'org_id': org_id,
+        'scenario': scenario,
+        'skip_search_record_hashes': [],
+    }
+    try:
+        result = flask_app.app.ai_services.search_with_trace(
+            query, connections, resolved_extra_sources, context, limit=limit,
+        )
+        return result, 200
+    except Exception as e:
+        logger.exception(e)
+        return {'error_msg': 'Internet server error.'}, 500
