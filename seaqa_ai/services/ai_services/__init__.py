@@ -643,3 +643,95 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
         ]
 
         return ranked_records, rerank_token_usage
+
+    def search_with_trace(self, query, connections, extra_sources, context, limit=5, tool_name='eval_search'):
+        """Run the same hybrid search + LLM rerank pipeline as search(), returning raw recall and reranked stages."""
+        if limit <= 0:
+            return {
+                'raw_recalled_records': [],
+                'reranked_records': [],
+                'rerank_token_usage': {'input_tokens': 0, 'output_tokens': 0, 'total_tokens': 0, 'cached_tokens': 0},
+                'timings_ms': {'keyword_search': 0, 'vector_search': 0, 'rerank': 0, 'total': 0},
+            }
+
+        total_begin = time.monotonic()
+        connection_ids = []
+        connection_id_type_map = {}
+        for conn in connections:
+            conn_id = conn['id']
+            connection_ids.append(conn_id)
+            connection_id_type_map[conn_id] = conn['type']
+        connection_ids_str = ','.join(str(cid) for cid in connection_ids)
+        connection_id_type_map.update({
+            ExtraSourceType.KNOWLEDGE_BASE.value: ExtraSourceType.KNOWLEDGE_BASE.value,
+            ExtraSourceType.TICKET.value: ExtraSourceType.TICKET.value,
+            ExtraSourceType.PORTAL_ISSUE.value: ExtraSourceType.PORTAL_ISSUE.value,
+        })
+
+        skip_search_record_hashes = context.get('skip_search_record_hashes', [])
+        project_uuid = context['project_uuid']
+
+        t0 = time.monotonic()
+        kw_records = self.app.seaqa_indexer_api.keyword_search(
+            query, project_uuid, connection_ids_str, extra_sources,
+        )
+        search_results = search_records_to_map(kw_records, {}, skip_search_record_hashes)
+        kw_ms = int((time.monotonic() - t0) * 1000)
+
+        t1 = time.monotonic()
+        query_vector = self.app.embedding_api.generate(
+            query, context,
+            purpose=LLMCallPurpose.SEARCH_QUERY_EMBEDDING, log_fields={'tool': tool_name},
+        )
+        vec_records = self.app.seaqa_indexer_api.vector_search(
+            query_vector, project_uuid, connection_ids_str, extra_sources,
+        )
+        search_results = search_records_to_map(vec_records, search_results, skip_search_record_hashes)
+        vec_ms = int((time.monotonic() - t1) * 1000)
+
+        raw_recalled_records = []
+        for conn_key, rec_map in search_results.items():
+            for rec_id, rec in rec_map.items():
+                source_type = rec.get('type') or connection_id_type_map.get(conn_key, '')
+                is_extra = ExtraSourceType.is_valid(source_type)
+                raw_recalled_records.append({
+                    'source_type': source_type,
+                    'connection_id': None if is_extra else rec.get('connection_id', conn_key),
+                    'record_id': rec.get('_id', rec_id),
+                    'score': rec.get('score'),
+                    'title': rec.get('title', ''),
+                })
+        raw_recalled_records.sort(key=lambda r: float(r.get('score') or 0), reverse=True)
+
+        t2 = time.monotonic()
+        ranked_map, rerank_token_usage = self._rank_search_results(
+            query, search_results, context, limit,
+            uuid_str_to_32_chars(project_uuid), connection_id_type_map,
+            call_back=None, tool_name=tool_name,
+        )
+        rerank_ms = int((time.monotonic() - t2) * 1000)
+
+        reranked_records = []
+        for conn_key, rec_map in ranked_map.items():
+            for rec_id, rec in rec_map.items():
+                source_type = rec.get('type') or connection_id_type_map.get(conn_key, '')
+                is_extra = ExtraSourceType.is_valid(source_type)
+                reranked_records.append({
+                    'source_type': source_type,
+                    'connection_id': None if is_extra else rec.get('connection_id', conn_key),
+                    'record_id': rec.get('_id', rec_id),
+                    'title': rec.get('title', ''),
+                    'ai_summary': rec.get('ai_summary', ''),
+                })
+
+        return {
+            'raw_recalled_records': raw_recalled_records,
+            'reranked_records': reranked_records,
+            'rerank_token_usage': rerank_token_usage,
+            'timings_ms': {
+                'keyword_search': kw_ms,
+                'vector_search': vec_ms,
+                'rerank': rerank_ms,
+                'total': int((time.monotonic() - total_begin) * 1000),
+            },
+        }

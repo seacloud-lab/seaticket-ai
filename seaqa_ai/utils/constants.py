@@ -173,6 +173,7 @@ class AIScenario(Enum):
     PORTAL_CHAT = 'portal-chat'
     SEARCH = 'search'
     RECORD_GENERATION = 'record-generation'
+    EVALUATION = 'evaluation'
     UNKNOWN = 'unknown'
 
     @classmethod

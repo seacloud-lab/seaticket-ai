@@ -3,8 +3,9 @@ import jwt
 import json
 from flask import Flask, request, Response, stream_with_context
 from seaqa_ai import config
-from seaqa_ai.utils import chunk_text, gen_record_hash
-from seaqa_ai.services.chat_service import StreamingChat, SyncChat
+from seaqa_ai.utils import chunk_text, gen_record_hash, uuid_str_to_32_chars
+from seaqa_ai.utils.constants import AIScenario, ConnectionType, ExtraSourceType, LLMCallPurpose
+from seaqa_ai.db.models import ProjectConnection
 from seaqa_ai.skills.loader import (
     load_builtin_skill_summaries_map,
     load_builtin_skill,
@@ -101,6 +102,7 @@ def get_ai_reply():
     connection_ids = data.get('connection_ids')
     extra_sources = data.get('extra_sources')
     disabled_builtin_skills = data.get('disabled_builtin_skills') or []
+    history_messages = data.get('history_messages')
     scenario = data.get('scenario', AIScenario.CHAT.value)
     context = {
         'session_uuid': session_uuid,
@@ -112,6 +114,7 @@ def get_ai_reply():
         'connection_ids': connection_ids,
         'extra_sources': extra_sources,
         'disabled_builtin_skills': disabled_builtin_skills if isinstance(disabled_builtin_skills, list) else [],
+        'history_messages': history_messages if isinstance(history_messages, list) else None,
         'skip_search_record_hashes': [
             gen_record_hash(attachment.get('type'), attachment.get('connection_id'), attachment.get('record_id'))
             for attachment in attachments
@@ -551,3 +554,163 @@ def regenerate_agent_suggestions():
         return {'error_msg': 'Internet server error.'}, 500
 
     return result, 200
+
+
+@flask_app.route('/internal/eval/search', methods=['POST'])
+def eval_search_api():
+    is_valid = check_auth_token(request)
+    if not is_valid:
+        return {'error_msg': 'Permission denied'}, 403
+
+    try:
+        data = json.loads(request.data)
+    except Exception as e:
+        logger.exception(e)
+        return {'error_msg': 'Bad request.'}, 400
+
+    query = str(data.get('query') or '').strip()
+    project_uuid = str(data.get('project_uuid') or '').strip()
+    search_scope = str(data.get('search_scope') or 'all').strip().lower()
+    connection_ids = data.get('connection_ids')
+    extra_sources = data.get('extra_sources')
+    org_id = data.get('org_id')
+    scenario = data.get('scenario', AIScenario.EVALUATION.value)
+    try:
+        limit = int(data.get('limit', 5))
+    except (TypeError, ValueError):
+        limit = 5
+
+    if not query:
+        return {'error_msg': 'query invalid.'}, 400
+    if not project_uuid:
+        return {'error_msg': 'project_uuid invalid.'}, 400
+    if search_scope not in ('all', 'documents', 'issues', 'tasks'):
+        return {'error_msg': 'search_scope invalid.'}, 400
+
+    project_uuid_32 = uuid_str_to_32_chars(project_uuid)
+    if search_scope == 'documents':
+        allowed_conn_types = set(ConnectionType.get_document_connection_types())
+        default_extra = list(ExtraSourceType.get_document_extra_source_types())
+    elif search_scope == 'issues':
+        allowed_conn_types = set(ConnectionType.get_issue_connection_types())
+        default_extra = list(ExtraSourceType.get_issue_extra_source_types())
+    elif search_scope == 'tasks':
+        allowed_conn_types = set(ConnectionType.get_task_connection_types())
+        default_extra = list(ExtraSourceType.get_task_extra_source_types())
+    else:
+        allowed_conn_types = set(
+            ConnectionType.get_document_connection_types()
+            + ConnectionType.get_issue_connection_types()
+            + ConnectionType.get_task_connection_types()
+        )
+        default_extra = list(
+            ExtraSourceType.get_document_extra_source_types()
+            + ExtraSourceType.get_issue_extra_source_types()
+            + ExtraSourceType.get_task_extra_source_types()
+        )
+
+    if extra_sources is None:
+        resolved_extra_sources = default_extra
+    else:
+        resolved_extra_sources = [s for s in extra_sources if s in default_extra]
+
+    with flask_app.app.ai_services.db_session_class() as db_session:
+        if connection_ids is not None:
+            connections = ProjectConnection.get_connections_by_ids(
+                db_session, project_uuid_32, connection_ids
+            )
+            connections = [c for c in connections if c['type'] in allowed_conn_types]
+        else:
+            connections = ProjectConnection.get_connections_by_project_and_types(
+                db_session, project_uuid_32, allowed_conn_types
+            )
+
+    context = {
+        'project_uuid': project_uuid,
+        'org_id': org_id,
+        'scenario': scenario,
+        'skip_search_record_hashes': [],
+    }
+    try:
+        result = flask_app.app.ai_services.search_with_trace(
+            query, connections, resolved_extra_sources, context, limit=limit,
+        )
+        return result, 200
+    except Exception as e:
+        logger.exception(e)
+        return {'error_msg': 'Internet server error.'}, 500
+
+
+@flask_app.route('/internal/eval/run-agent', methods=['POST'])
+def internal_eval_run_agent():
+    """Synchronous dry-run Agent execution endpoint for offline evaluation."""
+    if not check_auth_token(request):
+        return {'error_msg': 'Permission denied.'}, 403
+    import uuid
+    from datetime import datetime, timezone
+    from seaqa_ai.agent.agent_service import AgentService, MissingRequiredLinkedTicket
+    from seaqa_ai.agent.models import AgentEvent, AgentTask
+
+    data = request.get_json() or {}
+    project_uuid = data.get('project_uuid')
+    source_type = data.get('source_type')
+    connection_id = data.get('connection_id')
+    record_id = data.get('record_id')
+    event = data.get('event')
+    model_override = data.get('model') or None
+    skip_record_hashes = data.get('skip_record_hashes') or []
+    skip_records = data.get('skip_records') or []
+    scenario = data.get('scenario') or AIScenario.EVALUATION.value
+
+    if not project_uuid or not source_type or record_id is None or not isinstance(event, dict) or not event.get('type'):
+        return {'error_msg': 'project_uuid, source_type, record_id, and event (with type) are required.'}, 400
+
+    project = flask_app.app.seaqa_db.get_project_by_uuid(project_uuid)
+    if not project:
+        return {'error_msg': 'Project not found.'}, 404
+
+    project = dict(project)
+    project_uuid_32 = uuid_str_to_32_chars(project['uuid'])
+    conn_type_map = {
+        'document_connections': ConnectionType.get_document_connection_types(),
+        'issue_connections': ConnectionType.get_issue_connection_types(),
+        'task_connections': ConnectionType.get_task_connection_types(),
+    }
+    with flask_app.app.db_session_class() as db_session:
+        for ctx_key, types in conn_type_map.items():
+            project[ctx_key] = (
+                ProjectConnection.get_connections_by_project_and_types(db_session, project_uuid_32, types)
+                if types else []
+            )
+
+    now_utc = datetime.now(timezone.utc)
+    trigger_event = AgentEvent(
+        project_uuid=project['uuid'],
+        source_type=str(source_type),
+        record_id=int(record_id),
+        event=event,
+        connection_id=int(connection_id) if connection_id is not None else None,
+        modified_time=now_utc,
+        received_at=now_utc,
+    )
+    task = AgentTask(
+        schema_version=1,
+        task_id=f'eval_{uuid.uuid4().hex[:12]}',
+        project_uuid=project['uuid'],
+        trigger_event=trigger_event,
+        created_at=now_utc,
+    )
+    try:
+        result = AgentService(flask_app.app, project).run_eval(
+            task,
+            model_override=model_override,
+            skip_record_hashes=skip_record_hashes,
+            skip_records=skip_records,
+            scenario=scenario,
+        )
+        return result, 200
+    except MissingRequiredLinkedTicket as e:
+        return {'status': 'skipped', 'reason': 'missing_required_linked_ticket', 'error_msg': str(e)}, 200
+    except Exception as e:
+        logger.exception(e)
+        return {'error_msg': str(e)}, 500
