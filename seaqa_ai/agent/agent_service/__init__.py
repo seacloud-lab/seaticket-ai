@@ -10,6 +10,7 @@ from seaqa_ai.agent.agent_service.constants import (
 )
 from seaqa_ai.agent.agent_service.phase_promoters import AgentPhasePromoter
 from seaqa_ai.utils.record import read_record
+from seaqa_ai.utils.record.identity import record_key
 from seaqa_ai.agent.utils.react.tracer import AgentReACTTracer
 from seaqa_ai.seadb_models import SchemaTables
 from seaqa_ai.utils import now_iso
@@ -135,6 +136,121 @@ class AgentService:
         finally:
             if tracer is not None and not traces_flushed:
                 tracer.flush()
+
+    def run_eval(
+        self,
+        task: AgentTask,
+        *,
+        model_override=None,
+        skip_record_hashes=None,
+        skip_records=None,
+        scenario='evaluation',
+    ) -> dict:
+        """Synchronous dry-run execution for evaluation: never persists to SeaDB or triggers auto actions."""
+        context = self._build_context(task)
+        context['scenario'] = scenario
+        if self.project.get('org_id') is not None:
+            context['org_id'] = self.project.get('org_id')
+
+        skips = list(skip_record_hashes or [])
+        for rec in (skip_records or []):
+            if isinstance(rec, dict) and rec.get('source_type') and rec.get('record_id') is not None:
+                skips.append(record_key(rec['source_type'], rec.get('connection_id'), int(rec['record_id'])))
+        if skips:
+            context['skip_search_record_hashes'] = list(dict.fromkeys(skips))
+
+        trigger_record = read_record(
+            source_type=task.trigger_event.source_type,
+            connection_id=task.trigger_event.connection_id,
+            record_id=task.trigger_event.record_id,
+            project_uuid=task.project_uuid,
+            app=self.app,
+            context=context,
+        )
+
+        tracer, trace_context = self._build_trace_context(
+            task, context, trigger_record,
+        )
+        context.update(trace_context)
+
+        settings = self.project.get('settings') or {}
+        agent_settings = settings.get('agent') or {}
+        if not isinstance(agent_settings, dict):
+            agent_settings = {}
+        ticket_rules = agent_settings.get('ticket_rules') or ''
+        if not isinstance(ticket_rules, str) or trace_context.get('source_type') != 'ticket':
+            ticket_rules = ''
+
+        effective_model = model_override or agent_settings.get('model')
+        responses_client = get_responses_client_by_model_id(
+            self.app.data_logger,
+            effective_model,
+        )
+
+        promoter = AgentPhasePromoter(
+            self.app,
+            task,
+            responses_client,
+            tracer,
+            context,
+            project_prompt=settings.get('prompt', ''),
+            ticket_rules=ticket_rules,
+        )
+        promoter.start()
+
+        actions = []
+        suggestions = []
+        by_phase = {}
+        totals = {'input_tokens': 0, 'cached_tokens': 0, 'output_tokens': 0, 'total_tokens': 0, 'duration_ms': 0}
+
+        for row in tracer:
+            phase_name = str(row.get('phase') or 'unknown')
+            stats = row.get('statistics') if isinstance(row.get('statistics'), dict) else {}
+            phase_bucket = by_phase.setdefault(
+                phase_name,
+                {'input_tokens': 0, 'cached_tokens': 0, 'output_tokens': 0, 'total_tokens': 0, 'duration_ms': 0, 'steps': 0},
+            )
+            phase_bucket['steps'] += 1
+            for k in ('input_tokens', 'cached_tokens', 'output_tokens', 'total_tokens', 'duration_ms'):
+                val = int(stats.get(k) or 0)
+                phase_bucket[k] += val
+                totals[k] += val
+
+            action_entry = {
+                'phase': phase_name,
+                'step': row.get('step'),
+                'action_type': row.get('action_type'),
+                'status': row.get('status'),
+                'tool_name': row.get('tool_name'),
+                'tool_arguments': row.get('tool_arguments'),
+                'suggestion_reason': row.get('suggestion_reason'),
+                'suggestion_content': row.get('suggestion_content'),
+                'suggestion_payload': row.get('suggestion_payload'),
+                'references': row.get('references'),
+                'statistics': stats,
+            }
+            actions.append(action_entry)
+            if row.get('action_type') == 'suggestion':
+                suggestions.append({
+                    'tool_name': row.get('tool_name'),
+                    'status': row.get('status'),
+                    'reason': row.get('suggestion_reason') or '',
+                    'content': row.get('suggestion_content') or '',
+                    'payload': row.get('suggestion_payload'),
+                })
+
+        return {
+            'status': 'completed',
+            'dry_run': True,
+            'model': effective_model,
+            'phases': promoter.result,
+            'actions': actions,
+            'suggestions': suggestions,
+            'token_usage': {
+                'by_phase': by_phase,
+                'total': totals,
+            },
+        }
 
     def _trigger_auto_actions(self, project_uuid, action_ids):
         if not action_ids or self.app.seaqa_web_api is None:

@@ -45,6 +45,17 @@ class BasicChat(object):
         self.load_extra_skill_tool = LoadExtraSkill()
 
     def _prepare_chat_memory(self, system_prompts, session_uuid, context):
+        history_messages = context.get('history_messages')
+        if isinstance(history_messages, list) and history_messages:
+            memory = ChatMemory(system_prompts)
+            for item in history_messages:
+                if not isinstance(item, dict):
+                    continue
+                role = item.get('role')
+                content = item.get('content')
+                if role in ('user', 'assistant') and isinstance(content, str) and content.strip():
+                    memory += {'role': role, 'content': content}
+            return memory
         if session_uuid and not config.DISABLE_CONTEXT:
             try:
                 message_model = PortalChatMessages if context.get('is_external_portal') else ChatMessages
