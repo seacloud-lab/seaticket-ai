@@ -707,17 +707,53 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
         search_results = search_records_to_map(vec_records, search_results, skip_search_record_hashes)
         vec_ms = int((time.monotonic() - t1) * 1000)
 
+        raw_meta_by_key = {}
+        for stage_name, stage_records in (('keyword', kw_records), ('vector', vec_records)):
+            for item in stage_records or []:
+                if not isinstance(item, dict):
+                    continue
+                st = item.get('type', '')
+                is_extra = ExtraSourceType.is_valid(st)
+                raw_cid = item.get('connection_id')
+                try:
+                    cid = None if is_extra else int(raw_cid)
+                except (TypeError, ValueError):
+                    cid = None if is_extra else raw_cid
+                raw_rid = item.get('_id')
+                try:
+                    rid = int(raw_rid)
+                except (TypeError, ValueError):
+                    rid = raw_rid
+                key = (st, cid, rid)
+                meta = raw_meta_by_key.setdefault(key, {'score': None, 'title': '', 'stages': []})
+                if stage_name not in meta['stages']:
+                    meta['stages'].append(stage_name)
+                if item.get('title') and not meta['title']:
+                    meta['title'] = item['title']
+                raw_score = item.get('score')
+                if raw_score is not None:
+                    try:
+                        sc = float(raw_score)
+                        if meta['score'] is None or sc > meta['score']:
+                            meta['score'] = sc
+                    except (TypeError, ValueError):
+                        pass
+
         raw_recalled_records = []
         for conn_key, rec_map in search_results.items():
             for rec_id, rec in rec_map.items():
                 source_type = rec.get('type') or connection_id_type_map.get(conn_key, '')
                 is_extra = ExtraSourceType.is_valid(source_type)
+                resolved_cid = None if is_extra else rec.get('connection_id', conn_key)
+                resolved_rid = rec.get('_id', rec_id)
+                meta = raw_meta_by_key.get((source_type, resolved_cid, resolved_rid)) or {}
                 raw_recalled_records.append({
                     'source_type': source_type,
-                    'connection_id': None if is_extra else rec.get('connection_id', conn_key),
-                    'record_id': rec.get('_id', rec_id),
-                    'score': rec.get('score'),
-                    'title': rec.get('title', ''),
+                    'connection_id': resolved_cid,
+                    'record_id': resolved_rid,
+                    'score': meta.get('score'),
+                    'title': meta.get('title') or rec.get('title', ''),
+                    'stages': meta.get('stages') or [],
                 })
         raw_recalled_records.sort(key=lambda r: float(r.get('score') or 0), reverse=True)
 
