@@ -202,6 +202,7 @@ class AgentService:
         suggestions = []
         by_phase = {}
         totals = {'input_tokens': 0, 'cached_tokens': 0, 'output_tokens': 0, 'total_tokens': 0, 'duration_ms': 0}
+        seen_trace_ids = set()
 
         for row in tracer:
             phase_name = str(row.get('phase') or 'unknown')
@@ -210,11 +211,16 @@ class AgentService:
                 phase_name,
                 {'input_tokens': 0, 'cached_tokens': 0, 'output_tokens': 0, 'total_tokens': 0, 'duration_ms': 0, 'steps': 0},
             )
-            phase_bucket['steps'] += 1
-            for k in ('input_tokens', 'cached_tokens', 'output_tokens', 'total_tokens', 'duration_ms'):
-                val = int(stats.get(k) or 0)
-                phase_bucket[k] += val
-                totals[k] += val
+            trace_id = row.get('trace_id')
+            should_count = not trace_id or trace_id not in seen_trace_ids
+            if trace_id:
+                seen_trace_ids.add(trace_id)
+            if should_count:
+                phase_bucket['steps'] += 1
+                for k in ('input_tokens', 'cached_tokens', 'output_tokens', 'total_tokens', 'duration_ms'):
+                    val = int(stats.get(k) or 0)
+                    phase_bucket[k] += val
+                    totals[k] += val
 
             action_entry = {
                 'phase': phase_name,
