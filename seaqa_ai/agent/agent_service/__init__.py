@@ -15,6 +15,7 @@ from seaqa_ai.agent.utils.react.tracer import AgentReACTTracer
 from seaqa_ai.seadb_models import SchemaTables
 from seaqa_ai.utils import now_iso
 from seaqa_ai.utils.constants import LANGUAGE
+from seaqa_ai.config import LLM_MODEL_ID_MODELS_MAP
 from seaqa_ai.utils.llm_api import get_responses_client_by_model_id
 
 
@@ -181,11 +182,18 @@ class AgentService:
         if not isinstance(ticket_rules, str) or trace_context.get('source_type') != 'ticket':
             ticket_rules = ''
 
+        if model_override and model_override not in LLM_MODEL_ID_MODELS_MAP:
+            raise ValueError(
+                f'Unknown model override {model_override!r}. '
+                f'Available models: {sorted(LLM_MODEL_ID_MODELS_MAP.keys())}'
+            )
+
         effective_model = model_override or agent_settings.get('model')
         responses_client = get_responses_client_by_model_id(
             self.app.data_logger,
             effective_model,
         )
+        resolved_model = getattr(responses_client, 'model_id', None) or effective_model
 
         promoter = AgentPhasePromoter(
             self.app,
@@ -248,7 +256,7 @@ class AgentService:
         return {
             'status': 'completed',
             'dry_run': True,
-            'model': effective_model,
+            'model': resolved_model,
             'phases': promoter.result,
             'actions': actions,
             'suggestions': suggestions,
