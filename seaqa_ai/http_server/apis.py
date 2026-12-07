@@ -692,10 +692,7 @@ def internal_eval_run_agent():
         return {'error_msg': 'project_uuid, source_type, record_id, and event (with type) are required.'}, 400
     if model_override and model_override not in config.LLM_MODEL_ID_MODELS_MAP:
         return {
-            'error_msg': (
-                f'Unknown model {model_override!r}. '
-                f'Available models: {sorted(config.LLM_MODEL_ID_MODELS_MAP.keys())}'
-            )
+            'error_msg': f'Unknown model override. Available models: {sorted(config.LLM_MODEL_ID_MODELS_MAP.keys())}'
         }, 400
 
     project = flask_app.app.seaqa_db.get_project_by_uuid(project_uuid)
