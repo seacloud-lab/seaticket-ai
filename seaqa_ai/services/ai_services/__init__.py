@@ -519,7 +519,7 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
         }
         """
         if not search_result:
-            return {}, {
+            return [], {
                 'input_tokens': 0,
                 'output_tokens': 0,
                 'total_tokens': 0,
@@ -536,7 +536,7 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
             call_back('update_execution_detail', {'Request title and ai_summary': f'time usage: {round(time_end - time_begin, 2)} s'})
 
         if not search_result:
-            return {}, {
+            return [], {
                 'input_tokens': 0,
                 'output_tokens': 0,
                 'total_tokens': 0,
@@ -545,7 +545,7 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
 
         # rank relevance
         time_begin = time.time()
-        new_records = new_records = [
+        new_records = [
             record 
             for record_id_record_map in search_result.values() 
             for record in record_id_record_map.values()
@@ -553,6 +553,8 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
         ranked_record_id_connection_pairs, rerank_token_usage = self.rank_records_by_relevance(query, new_records, context, tool_name=tool_name)
         ranked_record_id_connection_pairs = ranked_record_id_connection_pairs[:limit]
         search_result_after_ranked = {}
+        ordered_pairs = []
+        seen_pairs = set()
         for pair in ranked_record_id_connection_pairs:
             after_unpack = pair.split(':')
             if len(after_unpack) != 2:
@@ -569,14 +571,18 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
             
             conn_results = search_result.get(connection_id)
             if conn_results and record_id in conn_results:
-                search_result_after_ranked.setdefault(connection_id, {})[record_id] = conn_results[record_id]
+                key = (connection_id, record_id)
+                if key not in seen_pairs:
+                    seen_pairs.add(key)
+                    ordered_pairs.append(key)
+                    search_result_after_ranked.setdefault(connection_id, {})[record_id] = conn_results[record_id]
 
         time_end = time.time()
         if isinstance(call_back, ChatCallBacker):
             call_back('update_execution_detail', {'Rerank search records': f'time usage: {round(time_end - time_begin, 2)} s; tokens usage: {rerank_token_usage["total_tokens"]} (↑{rerank_token_usage["input_tokens"]} ↓{rerank_token_usage["output_tokens"]})'})
 
         if not search_result_after_ranked:
-            return {}, rerank_token_usage
+            return [], rerank_token_usage
         
         # Get lightweight metadata only; record content is read separately.
         time_begin = time.time()
@@ -587,7 +593,23 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
         if isinstance(call_back, ChatCallBacker):
             call_back('update_execution_detail', {'Request search metadata': f'time usage: {round(time_end - time_begin, 2)} s'})
 
-        return search_result_after_ranked, rerank_token_usage
+        # Restore global reranked order across connections instead of grouping by connection_id.
+        ranked_records = []
+        for conn_key, rec_id in ordered_pairs:
+            conn_map = search_result_after_ranked.get(conn_key)
+            if not conn_map or rec_id not in conn_map:
+                continue
+            rec = conn_map[rec_id]
+            source_type = rec.get('type') or connection_id_type_map.get(conn_key, '')
+            if source_type and not rec.get('type'):
+                rec['type'] = source_type
+            if 'connection_id' not in rec and not ExtraSourceType.is_valid(source_type):
+                rec['connection_id'] = conn_key
+            if '_id' not in rec:
+                rec['_id'] = rec_id
+            ranked_records.append(rec)
+
+        return ranked_records, rerank_token_usage
     
     def search(self, query, connections, extra_sources, context, limit=100, call_back=None, tool_name=None):
         if limit <= 0:
@@ -632,15 +654,11 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
         if isinstance(call_back, ChatCallBacker):
             call_back('update_execution_detail', {'Vector search': f'time usage: {round(time_end - time_begin, 2)} s'})
 
-        # rerank search data
-        search_results, rerank_token_usage = self._rank_search_results(query, search_results, context, limit, uuid_str_to_32_chars(project_uuid), connection_id_type_map, call_back, tool_name=tool_name)
-
-        # reformat to list
-        ranked_records = [
-            record
-            for sublist in search_results.values()
-            for record in sublist.values()
-        ]
+        # rerank search data (already in global reranked order)
+        ranked_records, rerank_token_usage = self._rank_search_results(
+            query, search_results, context, limit, uuid_str_to_32_chars(project_uuid),
+            connection_id_type_map, call_back, tool_name=tool_name,
+        )
 
         return ranked_records, rerank_token_usage
 
@@ -704,7 +722,7 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
         raw_recalled_records.sort(key=lambda r: float(r.get('score') or 0), reverse=True)
 
         t2 = time.monotonic()
-        ranked_map, rerank_token_usage = self._rank_search_results(
+        ranked_list, rerank_token_usage = self._rank_search_results(
             query, search_results, context, limit,
             uuid_str_to_32_chars(project_uuid), connection_id_type_map,
             call_back=None, tool_name=tool_name,
@@ -712,17 +730,16 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
         rerank_ms = int((time.monotonic() - t2) * 1000)
 
         reranked_records = []
-        for conn_key, rec_map in ranked_map.items():
-            for rec_id, rec in rec_map.items():
-                source_type = rec.get('type') or connection_id_type_map.get(conn_key, '')
-                is_extra = ExtraSourceType.is_valid(source_type)
-                reranked_records.append({
-                    'source_type': source_type,
-                    'connection_id': None if is_extra else rec.get('connection_id', conn_key),
-                    'record_id': rec.get('_id', rec_id),
-                    'title': rec.get('title', ''),
-                    'ai_summary': rec.get('ai_summary', ''),
-                })
+        for rec in ranked_list:
+            source_type = rec.get('type', '')
+            is_extra = ExtraSourceType.is_valid(source_type)
+            reranked_records.append({
+                'source_type': source_type,
+                'connection_id': None if is_extra else rec.get('connection_id'),
+                'record_id': rec.get('_id'),
+                'title': rec.get('title', ''),
+                'ai_summary': rec.get('ai_summary', ''),
+            })
 
         return {
             'raw_recalled_records': raw_recalled_records,
