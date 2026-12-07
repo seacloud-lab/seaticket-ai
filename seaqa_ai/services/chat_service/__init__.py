@@ -7,7 +7,7 @@ from seaqa_ai import config
 from seaqa_ai.db import init_db_session_class
 from seaqa_ai.db.models import ProjectConnection, PortalChatMessages, ChatMessages
 from seaqa_ai.utils import uuid_str_to_32_chars, remove_reference_markers, remove_sources_content_and_snippets, get_answer_and_sources
-from seaqa_ai.utils.constants import ConnectionType, LLMCallPurpose
+from seaqa_ai.utils.constants import AIScenario, ConnectionType, LLMCallPurpose
 from seaqa_ai.utils.llm_api import get_responses_client_by_model_id, STREAM_TEXT_DELTA, STREAM_REASONING_DELTA, STREAM_COMPLETED
 from seaqa_ai.utils.sse import SSE
 from seaqa_ai.utils.record import ensure_record_context
@@ -295,11 +295,37 @@ class SyncChat(BasicChat):
                 answer, sources = get_answer_and_sources(context.get('reference_pool'), content)
                 answer, sources = self._apply_portal_citation_policy(answer, sources, context)
 
-                return {
+                tp_details = tool_executor.thought_process.details
+                response_payload = {
                     'answer': answer,
-                    'thought_process': {} if context.get('is_external_portal') else tool_executor.thought_process.details,
-                    'sources': remove_sources_content_and_snippets(sources)
+                    # External portal responses intentionally omit thought_process so internal
+                    # prompts, tool traces, and non-public reasoning are never exposed to portal users.
+                    'thought_process': {} if context.get('is_external_portal') else tp_details,
+                    'sources': remove_sources_content_and_snippets(sources),
                 }
+                # For trusted evaluation requests (authenticated via internal JWT with scenario="evaluation"),
+                # attach minimal structured telemetry (read records, token usage, steps) separately from
+                # thought_process. This lets portal-mode evaluations measure Read Recall and token cost
+                # without leaking thought_process to normal portal traffic.
+                if context.get('scenario') == AIScenario.EVALUATION.value:
+                    observations = context.get('record_observations')
+                    read_records = observations.reported_identities if observations is not None else []
+                    tp_tokens = ((tp_details.get('static') or {}).get('token_usage')) if isinstance(tp_details, dict) else None
+                    token_usage = None
+                    if isinstance(tp_tokens, dict) and tp_tokens:
+                        token_usage = {
+                            'input_tokens': int((tp_tokens.get('input_tokens') or {}).get('total') or 0),
+                            'cached_tokens': int((tp_tokens.get('cached_tokens') or {}).get('total') or 0),
+                            'output_tokens': int((tp_tokens.get('output_tokens') or {}).get('total') or 0),
+                            'total_tokens': int((tp_tokens.get('total_tokens') or {}).get('total') or 0),
+                        }
+                    steps = (len(tp_details.get('actions') or []) + 1) if isinstance(tp_details, dict) and tp_details else None
+                    response_payload['eval_stats'] = {
+                        'read_records': read_records,
+                        'token_usage': token_usage,
+                        'steps': steps,
+                    }
+                return response_payload
         raise AssertionError('Invalid AI responses led to unexpected steps.')
 
 class StreamingChat(BasicChat):
