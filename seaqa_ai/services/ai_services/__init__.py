@@ -234,7 +234,7 @@ class AIServices:
             'tags': tag_ids,
         }
 
-    def gen_ticket_from_record(self, record_detail, context):
+    def gen_ticket_from_record(self, record_detail, context, *, record_token_usage=None):
         """
         Generate a ticket draft from the input record.
         type is a tickets type option id and tags are tag row ids.
@@ -267,10 +267,18 @@ class AIServices:
                 messages=messages,
                 context=context,
                 response_format=gen_completion_format(SCHEMAS_MAP['generate_ticket'])
-            ).choices[0].message.content
+            )
+            if record_token_usage is not None:
+                try:
+                    usage = BasicLLMAPI._usage_from_response(response)
+                    if usage:
+                        usage['credit_used'] = llm_client.get_credit_used(usage)
+                        record_token_usage(usage)
+                except Exception:
+                    logger.warning('Failed to record ticket draft token usage', exc_info=True)
 
             try:
-                result = json_repair.loads(response, strict=True)
+                result = json_repair.loads(response.choices[0].message.content, strict=True)
             except Exception as e:
                 logger.exception(f'Failure to parse ticket result: {e}')
                 return self._empty_generated_ticket()

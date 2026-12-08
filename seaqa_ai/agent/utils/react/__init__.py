@@ -396,6 +396,7 @@ class AgentReACT:
             registration_constants = dict(self.context)
             registration_constants.update({
                 'app': self.app,
+                'record_token_usage': self.tool_executor.record_token_usage,
                 'responses_client': self.responses_client,
                 'react_tracer': self.react_tracer,
                 'context': self.context,

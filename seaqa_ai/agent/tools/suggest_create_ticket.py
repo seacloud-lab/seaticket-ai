@@ -19,7 +19,7 @@ class SuggestCreateTicket(BasicAgentSuggestionTool):
         'strict': True,
     }
 
-    def execute(self, reason, context=None, app=None):
+    def execute(self, reason, context=None, app=None, *, record_token_usage=None):
         reason = str(reason or '').strip()
         if not reason:
             raise ValueError('reason must not be empty')
@@ -34,11 +34,14 @@ class SuggestCreateTicket(BasicAgentSuggestionTool):
         }, ensure_ascii=False, indent=2)
         content = ''
         if app is not None and context.get('project_uuid'):
-            draft = app.ai_services.gen_ticket_from_record(detail, {
+            draft_context = {
                 'project_uuid': context['project_uuid'],
                 'org_id': context.get('org_id', -1),
-                'scenario': AIScenario.RECORD_GENERATION.value,
-            }) or {}
+                'scenario': context.get('scenario') or AIScenario.RECORD_GENERATION.value,
+            }
+            draft = app.ai_services.gen_ticket_from_record(
+                detail, draft_context, record_token_usage=record_token_usage,
+            ) or {}
             priority = draft.get('priority')
             if isinstance(priority, bool) or not isinstance(priority, int):
                 priority = 0
