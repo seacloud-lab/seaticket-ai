@@ -332,13 +332,13 @@ class SyncChat(BasicChat):
                 if context.get('scenario') == AIScenario.EVALUATION.value:
                     observations = context.get('record_observations')
                     read_records = observations.reported_identities if observations is not None else []
-                    tool_usage = getattr(tool_executor, '_token_usage', None) or {}
-                    combined_usage = dict(eval_token_usage)
-                    if isinstance(tool_usage, dict) and tool_usage:
-                        combined_usage['credit_used'] = sum_credit_used(eval_token_usage, tool_usage)
+                    tool_usage = tool_executor.pop_token_usage()
+                    eval_token_usage['credit_used'] = sum_credit_used(eval_token_usage, tool_usage)
+                    for key in ('input_tokens', 'cached_tokens', 'output_tokens', 'total_tokens'):
+                        eval_token_usage[key] += tool_usage.get(key, 0)
                     response_payload['eval_stats'] = {
                         'read_records': read_records,
-                        'token_usage': combined_usage,
+                        'token_usage': eval_token_usage,
                         'steps': current_step,
                     }
                 return response_payload
