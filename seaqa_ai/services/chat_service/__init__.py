@@ -190,6 +190,14 @@ class SyncChat(BasicChat):
 
         current_step = 0
         has_inserter_max_step_prompt = False
+        # Track token usage directly in SyncChat so evaluation telemetry works even when
+        # THOUGHT_PROCESS_ENABLED is False (the default).
+        eval_token_usage = {
+            'input_tokens': 0,
+            'cached_tokens': 0,
+            'output_tokens': 0,
+            'total_tokens': 0,
+        }
         while current_step < config.MAX_STEPS:
             current_step += 1
             self._register_tools(tool_executor, context)
@@ -212,6 +220,9 @@ class SyncChat(BasicChat):
                         **completion_kwargs
                     )
                     response_token_usage = result.usage
+                    if isinstance(response_token_usage, dict):
+                        for key in eval_token_usage:
+                            eval_token_usage[key] += int(response_token_usage.get(key) or 0)
                     llm_message = result
                     if llm_message.tool_calls and current_step >= config.MAX_STEPS:
                         time_usage = time.time() - time_begin
@@ -305,25 +316,16 @@ class SyncChat(BasicChat):
                 }
                 # For trusted evaluation requests (authenticated via internal JWT with scenario="evaluation"),
                 # attach minimal structured telemetry (read records, token usage, steps) separately from
-                # thought_process. This lets portal-mode evaluations measure Read Recall and token cost
-                # without leaking thought_process to normal portal traffic.
+                # thought_process. Accumulating tokens/steps directly in SyncChat keeps telemetry available
+                # even when THOUGHT_PROCESS_ENABLED is False (default), without leaking thought_process to
+                # normal portal traffic.
                 if context.get('scenario') == AIScenario.EVALUATION.value:
                     observations = context.get('record_observations')
                     read_records = observations.reported_identities if observations is not None else []
-                    tp_tokens = ((tp_details.get('static') or {}).get('token_usage')) if isinstance(tp_details, dict) else None
-                    token_usage = None
-                    if isinstance(tp_tokens, dict) and tp_tokens:
-                        token_usage = {
-                            'input_tokens': int((tp_tokens.get('input_tokens') or {}).get('total') or 0),
-                            'cached_tokens': int((tp_tokens.get('cached_tokens') or {}).get('total') or 0),
-                            'output_tokens': int((tp_tokens.get('output_tokens') or {}).get('total') or 0),
-                            'total_tokens': int((tp_tokens.get('total_tokens') or {}).get('total') or 0),
-                        }
-                    steps = (len(tp_details.get('actions') or []) + 1) if isinstance(tp_details, dict) and tp_details else None
                     response_payload['eval_stats'] = {
                         'read_records': read_records,
-                        'token_usage': token_usage,
-                        'steps': steps,
+                        'token_usage': eval_token_usage,
+                        'steps': current_step,
                     }
                 return response_payload
         raise AssertionError('Invalid AI responses led to unexpected steps.')
