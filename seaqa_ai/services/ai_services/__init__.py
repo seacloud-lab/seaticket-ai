@@ -664,11 +664,14 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
 
     def search_with_trace(self, query, connections, extra_sources, context, limit=5, tool_name='eval_search'):
         """Run the same hybrid search + LLM rerank pipeline as search(), returning raw recall and reranked stages."""
+        token_fields = ('input_tokens', 'output_tokens', 'cached_tokens', 'total_tokens')
         if limit <= 0:
             return {
                 'raw_recalled_records': [],
                 'reranked_records': [],
-                'rerank_token_usage': {'input_tokens': 0, 'output_tokens': 0, 'total_tokens': 0, 'cached_tokens': 0},
+                'embedding_token_usage': dict.fromkeys(token_fields, 0),
+                'rerank_token_usage': dict.fromkeys(token_fields, 0),
+                'token_usage': dict.fromkeys(token_fields, 0),
                 'timings_ms': {'keyword_search': 0, 'vector_search': 0, 'rerank': 0, 'total': 0},
             }
 
@@ -697,7 +700,7 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
         kw_ms = int((time.monotonic() - t0) * 1000)
 
         t1 = time.monotonic()
-        query_vector = self.app.embedding_api.generate(
+        query_vector, embedding_usage = self.app.embedding_api.generate_with_usage(
             query, context,
             purpose=LLMCallPurpose.SEARCH_QUERY_EMBEDDING, log_fields={'tool': tool_name},
         )
@@ -780,7 +783,11 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
         return {
             'raw_recalled_records': raw_recalled_records,
             'reranked_records': reranked_records,
+            'embedding_token_usage': embedding_usage or None,
             'rerank_token_usage': rerank_token_usage,
+            'token_usage': {
+                key: embedding_usage[key] + rerank_token_usage[key] for key in token_fields
+            } if embedding_usage else None,
             'timings_ms': {
                 'keyword_search': kw_ms,
                 'vector_search': vec_ms,

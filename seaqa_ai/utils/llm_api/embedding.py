@@ -27,12 +27,16 @@ class EmbeddingAPI(BasicLLMAPI):
         return response
 
     def generate(self, text, context, purpose=None, log_fields=None):
+        vector, _ = self.generate_with_usage(text, context, purpose, log_fields)
+        return vector
+
+    def generate_with_usage(self, text, context, purpose=None, log_fields=None):
         response = self._embedding([text], context, purpose, log_fields)
 
         if len(response.data) != 1 or not response.data[0].get('embedding'):
             raise ConnectionError('Failure to generate embedding')
 
-        return response.data[0]['embedding']
+        return response.data[0]['embedding'], self._usage_from_response(response)
 
     def batch_generate(self, texts, context, purpose=None, log_fields=None):
         response = self._embedding(texts, context, purpose, {'count': len(texts), **(log_fields or {})})
