@@ -223,16 +223,23 @@ class SyncChat(BasicChat):
                         **completion_kwargs
                     )
                     response_token_usage = result.usage
-                    has_usage = isinstance(response_token_usage, dict) and any(
-                        response_token_usage.get(k) is not None
-                        for k in ('input_tokens', 'output_tokens', 'total_tokens')
+                    has_usage = isinstance(response_token_usage, dict) and (
+                        response_token_usage.get('input_tokens') is not None
+                        and response_token_usage.get('output_tokens') is not None
                     )
                     if has_usage:
+                        input_tokens = int(response_token_usage['input_tokens'])
+                        output_tokens = int(response_token_usage['output_tokens'])
+                        total_tokens = (
+                            int(response_token_usage['total_tokens'])
+                            if response_token_usage.get('total_tokens') is not None
+                            else input_tokens + output_tokens
+                        )
                         step_usage = {
-                            'input_tokens': int(response_token_usage.get('input_tokens') or 0),
+                            'input_tokens': input_tokens,
                             'cached_tokens': int(response_token_usage.get('cached_tokens') or 0),
-                            'output_tokens': int(response_token_usage.get('output_tokens') or 0),
-                            'total_tokens': int(response_token_usage.get('total_tokens') or 0),
+                            'output_tokens': output_tokens,
+                            'total_tokens': total_tokens,
                         }
                         step_usage['credit_used'] = llm_client.get_credit_used(step_usage)
                         for key in ('input_tokens', 'cached_tokens', 'output_tokens', 'total_tokens'):
