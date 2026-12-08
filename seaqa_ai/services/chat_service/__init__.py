@@ -200,6 +200,7 @@ class SyncChat(BasicChat):
             'total_tokens': 0,
             'credit_used': 0,
         }
+        eval_usage_complete = True
         while current_step < config.MAX_STEPS:
             current_step += 1
             self._register_tools(tool_executor, context)
@@ -222,7 +223,11 @@ class SyncChat(BasicChat):
                         **completion_kwargs
                     )
                     response_token_usage = result.usage
-                    if isinstance(response_token_usage, dict):
+                    has_usage = isinstance(response_token_usage, dict) and any(
+                        response_token_usage.get(k) is not None
+                        for k in ('input_tokens', 'output_tokens', 'total_tokens')
+                    )
+                    if has_usage:
                         step_usage = {
                             'input_tokens': int(response_token_usage.get('input_tokens') or 0),
                             'cached_tokens': int(response_token_usage.get('cached_tokens') or 0),
@@ -233,6 +238,8 @@ class SyncChat(BasicChat):
                         for key in ('input_tokens', 'cached_tokens', 'output_tokens', 'total_tokens'):
                             eval_token_usage[key] += step_usage[key]
                         eval_token_usage['credit_used'] = sum_credit_used(eval_token_usage, step_usage)
+                    else:
+                        eval_usage_complete = False
                     llm_message = result
                     if llm_message.tool_calls and current_step >= config.MAX_STEPS:
                         time_usage = time.time() - time_begin
@@ -333,12 +340,16 @@ class SyncChat(BasicChat):
                     observations = context.get('record_observations')
                     read_records = observations.reported_identities if observations is not None else []
                     tool_usage = tool_executor.pop_token_usage()
-                    eval_token_usage['credit_used'] = sum_credit_used(eval_token_usage, tool_usage)
-                    for key in ('input_tokens', 'cached_tokens', 'output_tokens', 'total_tokens'):
-                        eval_token_usage[key] += tool_usage.get(key, 0)
+                    if eval_usage_complete:
+                        eval_token_usage['credit_used'] = sum_credit_used(eval_token_usage, tool_usage)
+                        for key in ('input_tokens', 'cached_tokens', 'output_tokens', 'total_tokens'):
+                            eval_token_usage[key] += tool_usage.get(key, 0)
+                        reported_usage = eval_token_usage
+                    else:
+                        reported_usage = None
                     response_payload['eval_stats'] = {
                         'read_records': read_records,
-                        'token_usage': eval_token_usage,
+                        'token_usage': reported_usage,
                         'steps': current_step,
                     }
                 return response_payload
