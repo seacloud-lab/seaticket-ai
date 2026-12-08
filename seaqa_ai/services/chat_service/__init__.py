@@ -9,6 +9,7 @@ from seaqa_ai.db.models import ProjectConnection, PortalChatMessages, ChatMessag
 from seaqa_ai.utils import uuid_str_to_32_chars, remove_reference_markers, remove_sources_content_and_snippets, get_answer_and_sources
 from seaqa_ai.utils.constants import AIScenario, ConnectionType, LLMCallPurpose
 from seaqa_ai.utils.llm_api import get_responses_client_by_model_id, STREAM_TEXT_DELTA, STREAM_REASONING_DELTA, STREAM_COMPLETED
+from seaqa_ai.utils.llm_api.usage import sum_credit_used
 from seaqa_ai.utils.sse import SSE
 from seaqa_ai.utils.record import ensure_record_context
 from seaqa_ai.utils.tools import OpenAIToolExecutor, SEARCH_TOOL_NAMES
@@ -190,13 +191,14 @@ class SyncChat(BasicChat):
 
         current_step = 0
         has_inserter_max_step_prompt = False
-        # Track token usage directly in SyncChat so evaluation telemetry works even when
-        # THOUGHT_PROCESS_ENABLED is False (the default).
+        # Track token usage and credit directly in SyncChat so evaluation telemetry works
+        # even when THOUGHT_PROCESS_ENABLED is False (the default).
         eval_token_usage = {
             'input_tokens': 0,
             'cached_tokens': 0,
             'output_tokens': 0,
             'total_tokens': 0,
+            'credit_used': 0,
         }
         while current_step < config.MAX_STEPS:
             current_step += 1
@@ -221,8 +223,16 @@ class SyncChat(BasicChat):
                     )
                     response_token_usage = result.usage
                     if isinstance(response_token_usage, dict):
-                        for key in eval_token_usage:
-                            eval_token_usage[key] += int(response_token_usage.get(key) or 0)
+                        step_usage = {
+                            'input_tokens': int(response_token_usage.get('input_tokens') or 0),
+                            'cached_tokens': int(response_token_usage.get('cached_tokens') or 0),
+                            'output_tokens': int(response_token_usage.get('output_tokens') or 0),
+                            'total_tokens': int(response_token_usage.get('total_tokens') or 0),
+                        }
+                        step_usage['credit_used'] = llm_client.get_credit_used(step_usage)
+                        for key in ('input_tokens', 'cached_tokens', 'output_tokens', 'total_tokens'):
+                            eval_token_usage[key] += step_usage[key]
+                        eval_token_usage['credit_used'] = sum_credit_used(eval_token_usage, step_usage)
                     llm_message = result
                     if llm_message.tool_calls and current_step >= config.MAX_STEPS:
                         time_usage = time.time() - time_begin
@@ -322,9 +332,13 @@ class SyncChat(BasicChat):
                 if context.get('scenario') == AIScenario.EVALUATION.value:
                     observations = context.get('record_observations')
                     read_records = observations.reported_identities if observations is not None else []
+                    tool_usage = getattr(tool_executor, '_token_usage', None) or {}
+                    combined_usage = dict(eval_token_usage)
+                    if isinstance(tool_usage, dict) and tool_usage:
+                        combined_usage['credit_used'] = sum_credit_used(eval_token_usage, tool_usage)
                     response_payload['eval_stats'] = {
                         'read_records': read_records,
-                        'token_usage': eval_token_usage,
+                        'token_usage': combined_usage,
                         'steps': current_step,
                     }
                 return response_payload

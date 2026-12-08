@@ -17,6 +17,7 @@ from seaqa_ai.utils import now_iso
 from seaqa_ai.utils.constants import LANGUAGE
 from seaqa_ai.config import LLM_MODEL_ID_MODELS_MAP
 from seaqa_ai.utils.llm_api import get_responses_client_by_model_id
+from seaqa_ai.utils.llm_api.usage import sum_credit_used
 
 
 logger = logging.getLogger(__name__)
@@ -209,7 +210,7 @@ class AgentService:
         actions = []
         suggestions = []
         by_phase = {}
-        totals = {'input_tokens': 0, 'cached_tokens': 0, 'output_tokens': 0, 'total_tokens': 0, 'duration_ms': 0}
+        totals = {'input_tokens': 0, 'cached_tokens': 0, 'output_tokens': 0, 'total_tokens': 0, 'duration_ms': 0, 'credit_used': 0}
         seen_trace_ids = set()
 
         for row in tracer:
@@ -217,7 +218,7 @@ class AgentService:
             stats = row.get('statistics') if isinstance(row.get('statistics'), dict) else {}
             phase_bucket = by_phase.setdefault(
                 phase_name,
-                {'input_tokens': 0, 'cached_tokens': 0, 'output_tokens': 0, 'total_tokens': 0, 'duration_ms': 0, 'steps': 0},
+                {'input_tokens': 0, 'cached_tokens': 0, 'output_tokens': 0, 'total_tokens': 0, 'duration_ms': 0, 'steps': 0, 'credit_used': 0},
             )
             trace_id = row.get('trace_id')
             should_count = not trace_id or trace_id not in seen_trace_ids
@@ -225,6 +226,8 @@ class AgentService:
                 seen_trace_ids.add(trace_id)
             if should_count:
                 phase_bucket['steps'] += 1
+                phase_bucket['credit_used'] = sum_credit_used(phase_bucket, stats)
+                totals['credit_used'] = sum_credit_used(totals, stats)
                 for k in ('input_tokens', 'cached_tokens', 'output_tokens', 'total_tokens', 'duration_ms'):
                     val = int(stats.get(k) or 0)
                     phase_bucket[k] += val
