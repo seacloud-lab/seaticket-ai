@@ -135,7 +135,7 @@ def get_ai_reply():
     if not isinstance(attachments, list):
         return {'error_msg': 'attachments invalid.'}, 400
     if scenario == AIScenario.EVALUATION.value and llm_model and llm_model not in config.LLM_MODEL_ID_MODELS_MAP:
-        return {'error_msg': f'Unknown llm_model: {llm_model}'}, 400
+        return {'error_msg': 'Unknown llm_model.'}, 400
     
     if stream:
         chat_service = StreamingChat(flask_app.app)
