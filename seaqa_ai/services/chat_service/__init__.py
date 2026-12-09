@@ -355,6 +355,7 @@ class SyncChat(BasicChat):
                     else:
                         reported_usage = None
                     response_payload['eval_stats'] = {
+                        'model': model,
                         'read_records': read_records,
                         'token_usage': reported_usage,
                         'steps': current_step,
