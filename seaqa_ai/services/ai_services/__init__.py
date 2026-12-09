@@ -788,9 +788,22 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
                 'ai_summary': rec.get('ai_summary', ''),
             })
 
+        rerank_model = None
+        try:
+            rerank_client = get_completion_client_by_model_tier(
+                self.app.data_logger,
+                AI_UTILS_TIER.get('rerank_relevance', MODEL_REASONING_TIER.MEDIUM.value),
+            )
+            rerank_model = getattr(rerank_client, 'model', None)
+        except Exception:
+            rerank_model = None
+        embedding_model = getattr(self.app.embedding_api, 'model', None)
+
         return {
             'raw_recalled_records': raw_recalled_records,
             'reranked_records': reranked_records,
+            'embedding_model': embedding_model,
+            'rerank_model': rerank_model,
             'embedding_token_usage': embedding_usage or None,
             'rerank_token_usage': rerank_token_usage,
             'token_usage': {
