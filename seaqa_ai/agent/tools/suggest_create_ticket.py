@@ -36,9 +36,10 @@ class SuggestCreateTicket(BasicAgentSuggestionTool):
         if app is not None and context.get('project_uuid'):
             draft_context = {
                 'project_uuid': context['project_uuid'],
-                'org_id': context.get('org_id', -1),
                 'scenario': context.get('scenario') or AIScenario.RECORD_GENERATION.value,
             }
+            if context.get('org_id') is not None:
+                draft_context['org_id'] = context['org_id']
             draft = app.ai_services.gen_ticket_from_record(
                 detail, draft_context, record_token_usage=record_token_usage,
             ) or {}
