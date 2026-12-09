@@ -49,13 +49,18 @@ class BasicChat(object):
         history_messages = context.get('history_messages')
         if isinstance(history_messages, list) and history_messages:
             memory = ChatMemory(system_prompts)
-            for item in history_messages:
-                if not isinstance(item, dict):
-                    continue
-                role = item.get('role')
-                content = item.get('content')
-                if role in ('user', 'assistant') and isinstance(content, str) and content.strip():
-                    memory += {'role': role, 'content': content}
+            valid_history = [
+                {'role': item.get('role'), 'content': item.get('content')}
+                for item in history_messages
+                if isinstance(item, dict)
+                and item.get('role') in ('user', 'assistant')
+                and isinstance(item.get('content'), str)
+                and item.get('content').strip()
+            ]
+            if config.CONTEXT_WINDOW_LIMIT and config.CONTEXT_WINDOW_LIMIT > 0:
+                valid_history = valid_history[-config.CONTEXT_WINDOW_LIMIT:]
+            for item in valid_history:
+                memory += item
             return memory
         if session_uuid and not config.DISABLE_CONTEXT:
             try:
