@@ -1,6 +1,6 @@
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import json_repair
 from sqlalchemy import text
@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 MAX_TEXT_CHARS = 2000
 CONTEXT_MESSAGE_LIMIT = 4
 MAX_QA_PER_RUN = 200
+LOOKBACK_DAYS = 7
 
 
 def analyze(app, project_uuid, should_stop=None):
@@ -28,6 +29,7 @@ def analyze(app, project_uuid, should_stop=None):
         logger.info('Knowledge gap analysis stopped for project %s', project_uuid_36)
         return
     cutoff = datetime.now(timezone.utc).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+    since = cutoff - timedelta(days=LOOKBACK_DAYS)
     limit = MAX_QA_PER_RUN
 
     with app.db_session_class() as session:
@@ -42,13 +44,15 @@ def analyze(app, project_uuid, should_stop=None):
                 'LEFT JOIN portal_chat_analysis a ON a.session_uuid = m.session_uuid '
                 'AND a.message_id = m.message_id '
                 'WHERE s.project_uuid = :project_uuid AND m.role = :role '
-                'AND m.message_id IS NOT NULL AND m.created_at < :cutoff '
+                'AND m.message_id IS NOT NULL '
+                'AND m.created_at >= :since AND m.created_at < :cutoff '
                 'AND (a.id IS NULL OR a.evaluated_at IS NULL) '
                 'ORDER BY m.created_at DESC LIMIT :limit'
             ),
             {
                 'project_uuid': project_uuid_36,
                 'role': 'user',
+                'since': since,
                 'cutoff': cutoff,
                 'limit': limit,
             },
