@@ -234,7 +234,7 @@ class AIServices:
             'tags': tag_ids,
         }
 
-    def gen_ticket_from_record(self, record_detail, context):
+    def gen_ticket_from_record(self, record_detail, context, *, record_token_usage=None):
         """
         Generate a ticket draft from the input record.
         type is a tickets type option id and tags are tag row ids.
@@ -267,10 +267,18 @@ class AIServices:
                 messages=messages,
                 context=context,
                 response_format=gen_completion_format(SCHEMAS_MAP['generate_ticket'])
-            ).choices[0].message.content
+            )
+            if record_token_usage is not None:
+                try:
+                    usage = BasicLLMAPI._usage_from_response(response)
+                    if usage:
+                        usage['credit_used'] = llm_client.get_credit_used(usage)
+                        record_token_usage(usage)
+                except Exception:
+                    logger.warning('Failed to record ticket draft token usage', exc_info=True)
 
             try:
-                result = json_repair.loads(response, strict=True)
+                result = json_repair.loads(response.choices[0].message.content, strict=True)
             except Exception as e:
                 logger.exception(f'Failure to parse ticket result: {e}')
                 return self._empty_generated_ticket()
@@ -519,7 +527,7 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
         }
         """
         if not search_result:
-            return {}, {
+            return [], {
                 'input_tokens': 0,
                 'output_tokens': 0,
                 'total_tokens': 0,
@@ -536,7 +544,7 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
             call_back('update_execution_detail', {'Request title and ai_summary': f'time usage: {round(time_end - time_begin, 2)} s'})
 
         if not search_result:
-            return {}, {
+            return [], {
                 'input_tokens': 0,
                 'output_tokens': 0,
                 'total_tokens': 0,
@@ -545,7 +553,7 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
 
         # rank relevance
         time_begin = time.time()
-        new_records = new_records = [
+        new_records = [
             record 
             for record_id_record_map in search_result.values() 
             for record in record_id_record_map.values()
@@ -553,6 +561,8 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
         ranked_record_id_connection_pairs, rerank_token_usage = self.rank_records_by_relevance(query, new_records, context, tool_name=tool_name)
         ranked_record_id_connection_pairs = ranked_record_id_connection_pairs[:limit]
         search_result_after_ranked = {}
+        ordered_pairs = []
+        seen_pairs = set()
         for pair in ranked_record_id_connection_pairs:
             after_unpack = pair.split(':')
             if len(after_unpack) != 2:
@@ -569,14 +579,18 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
             
             conn_results = search_result.get(connection_id)
             if conn_results and record_id in conn_results:
-                search_result_after_ranked.setdefault(connection_id, {})[record_id] = conn_results[record_id]
+                key = (connection_id, record_id)
+                if key not in seen_pairs:
+                    seen_pairs.add(key)
+                    ordered_pairs.append(key)
+                    search_result_after_ranked.setdefault(connection_id, {})[record_id] = conn_results[record_id]
 
         time_end = time.time()
         if isinstance(call_back, ChatCallBacker):
             call_back('update_execution_detail', {'Rerank search records': f'time usage: {round(time_end - time_begin, 2)} s; tokens usage: {rerank_token_usage["total_tokens"]} (↑{rerank_token_usage["input_tokens"]} ↓{rerank_token_usage["output_tokens"]})'})
 
         if not search_result_after_ranked:
-            return {}, rerank_token_usage
+            return [], rerank_token_usage
         
         # Get lightweight metadata only; record content is read separately.
         time_begin = time.time()
@@ -587,7 +601,23 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
         if isinstance(call_back, ChatCallBacker):
             call_back('update_execution_detail', {'Request search metadata': f'time usage: {round(time_end - time_begin, 2)} s'})
 
-        return search_result_after_ranked, rerank_token_usage
+        # Restore global reranked order across connections instead of grouping by connection_id.
+        ranked_records = []
+        for conn_key, rec_id in ordered_pairs:
+            conn_map = search_result_after_ranked.get(conn_key)
+            if not conn_map or rec_id not in conn_map:
+                continue
+            rec = conn_map[rec_id]
+            source_type = rec.get('type') or connection_id_type_map.get(conn_key, '')
+            if source_type and not rec.get('type'):
+                rec['type'] = source_type
+            if 'connection_id' not in rec and not ExtraSourceType.is_valid(source_type):
+                rec['connection_id'] = conn_key
+            if '_id' not in rec:
+                rec['_id'] = rec_id
+            ranked_records.append(rec)
+
+        return ranked_records, rerank_token_usage
     
     def search(self, query, connections, extra_sources, context, limit=100, call_back=None, tool_name=None):
         if limit <= 0:
@@ -632,14 +662,157 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
         if isinstance(call_back, ChatCallBacker):
             call_back('update_execution_detail', {'Vector search': f'time usage: {round(time_end - time_begin, 2)} s'})
 
-        # rerank search data
-        search_results, rerank_token_usage = self._rank_search_results(query, search_results, context, limit, uuid_str_to_32_chars(project_uuid), connection_id_type_map, call_back, tool_name=tool_name)
-
-        # reformat to list
-        ranked_records = [
-            record
-            for sublist in search_results.values()
-            for record in sublist.values()
-        ]
+        # rerank search data (already in global reranked order)
+        ranked_records, rerank_token_usage = self._rank_search_results(
+            query, search_results, context, limit, uuid_str_to_32_chars(project_uuid),
+            connection_id_type_map, call_back, tool_name=tool_name,
+        )
 
         return ranked_records, rerank_token_usage
+
+    def search_with_trace(self, query, connections, extra_sources, context, limit=5, tool_name='eval_search'):
+        """Run the same hybrid search + LLM rerank pipeline as search(), returning raw recall and reranked stages."""
+        token_fields = ('input_tokens', 'output_tokens', 'cached_tokens', 'total_tokens')
+        if limit <= 0:
+            return {
+                'raw_recalled_records': [],
+                'reranked_records': [],
+                'embedding_token_usage': dict.fromkeys(token_fields, 0),
+                'rerank_token_usage': dict.fromkeys(token_fields, 0),
+                'token_usage': dict.fromkeys(token_fields, 0),
+                'timings_ms': {'keyword_search': 0, 'vector_search': 0, 'rerank': 0, 'total': 0},
+            }
+
+        total_begin = time.monotonic()
+        connection_ids = []
+        connection_id_type_map = {}
+        for conn in connections:
+            conn_id = conn['id']
+            connection_ids.append(conn_id)
+            connection_id_type_map[conn_id] = conn['type']
+        connection_ids_str = ','.join(str(cid) for cid in connection_ids)
+        connection_id_type_map.update({
+            ExtraSourceType.KNOWLEDGE_BASE.value: ExtraSourceType.KNOWLEDGE_BASE.value,
+            ExtraSourceType.TICKET.value: ExtraSourceType.TICKET.value,
+            ExtraSourceType.PORTAL_ISSUE.value: ExtraSourceType.PORTAL_ISSUE.value,
+        })
+
+        skip_search_record_hashes = context.get('skip_search_record_hashes', [])
+        project_uuid = context['project_uuid']
+
+        t0 = time.monotonic()
+        kw_records = self.app.seaqa_indexer_api.keyword_search(
+            query, project_uuid, connection_ids_str, extra_sources,
+        )
+        search_results = search_records_to_map(kw_records, {}, skip_search_record_hashes)
+        kw_ms = int((time.monotonic() - t0) * 1000)
+
+        t1 = time.monotonic()
+        query_vector, embedding_usage = self.app.embedding_api.generate_with_usage(
+            query, context,
+            purpose=LLMCallPurpose.SEARCH_QUERY_EMBEDDING, log_fields={'tool': tool_name},
+        )
+        vec_records = self.app.seaqa_indexer_api.vector_search(
+            query_vector, project_uuid, connection_ids_str, extra_sources,
+        )
+        search_results = search_records_to_map(vec_records, search_results, skip_search_record_hashes)
+        vec_ms = int((time.monotonic() - t1) * 1000)
+
+        raw_meta_by_key = {}
+        for stage_name, stage_records in (('keyword', kw_records), ('vector', vec_records)):
+            for item in stage_records or []:
+                if not isinstance(item, dict):
+                    continue
+                st = item.get('type', '')
+                is_extra = ExtraSourceType.is_valid(st)
+                raw_cid = item.get('connection_id')
+                try:
+                    cid = None if is_extra else int(raw_cid)
+                except (TypeError, ValueError):
+                    cid = None if is_extra else raw_cid
+                raw_rid = item.get('_id')
+                try:
+                    rid = int(raw_rid)
+                except (TypeError, ValueError):
+                    rid = raw_rid
+                key = (st, cid, rid)
+                meta = raw_meta_by_key.setdefault(key, {'score': None, 'title': '', 'stages': []})
+                if stage_name not in meta['stages']:
+                    meta['stages'].append(stage_name)
+                if item.get('title') and not meta['title']:
+                    meta['title'] = item['title']
+                raw_score = item.get('score')
+                if raw_score is not None:
+                    try:
+                        sc = float(raw_score)
+                        if meta['score'] is None or sc > meta['score']:
+                            meta['score'] = sc
+                    except (TypeError, ValueError):
+                        pass
+
+        raw_recalled_records = []
+        for conn_key, rec_map in search_results.items():
+            for rec_id, rec in rec_map.items():
+                source_type = rec.get('type') or connection_id_type_map.get(conn_key, '')
+                is_extra = ExtraSourceType.is_valid(source_type)
+                resolved_cid = None if is_extra else rec.get('connection_id', conn_key)
+                resolved_rid = rec.get('_id', rec_id)
+                meta = raw_meta_by_key.get((source_type, resolved_cid, resolved_rid)) or {}
+                raw_recalled_records.append({
+                    'source_type': source_type,
+                    'connection_id': resolved_cid,
+                    'record_id': resolved_rid,
+                    'score': meta.get('score'),
+                    'title': meta.get('title') or rec.get('title', ''),
+                    'stages': meta.get('stages') or [],
+                })
+        raw_recalled_records.sort(key=lambda r: float(r.get('score') or 0), reverse=True)
+
+        t2 = time.monotonic()
+        ranked_list, rerank_token_usage = self._rank_search_results(
+            query, search_results, context, limit,
+            uuid_str_to_32_chars(project_uuid), connection_id_type_map,
+            call_back=None, tool_name=tool_name,
+        )
+        rerank_ms = int((time.monotonic() - t2) * 1000)
+
+        reranked_records = []
+        for rec in ranked_list:
+            source_type = rec.get('type', '')
+            is_extra = ExtraSourceType.is_valid(source_type)
+            reranked_records.append({
+                'source_type': source_type,
+                'connection_id': None if is_extra else rec.get('connection_id'),
+                'record_id': rec.get('_id'),
+                'title': rec.get('title', ''),
+                'ai_summary': rec.get('ai_summary', ''),
+            })
+
+        rerank_model = None
+        try:
+            rerank_client = get_completion_client_by_model_tier(
+                self.app.data_logger,
+                AI_UTILS_TIER.get('rerank_relevance', MODEL_REASONING_TIER.MEDIUM.value),
+            )
+            rerank_model = getattr(rerank_client, 'model', None)
+        except Exception:
+            rerank_model = None
+        embedding_model = getattr(self.app.embedding_api, 'model', None)
+
+        return {
+            'raw_recalled_records': raw_recalled_records,
+            'reranked_records': reranked_records,
+            'embedding_model': embedding_model,
+            'rerank_model': rerank_model,
+            'embedding_token_usage': embedding_usage or None,
+            'rerank_token_usage': rerank_token_usage,
+            'token_usage': {
+                key: embedding_usage[key] + rerank_token_usage[key] for key in token_fields
+            } if embedding_usage else None,
+            'timings_ms': {
+                'keyword_search': kw_ms,
+                'vector_search': vec_ms,
+                'rerank': rerank_ms,
+                'total': int((time.monotonic() - total_begin) * 1000),
+            },
+        }

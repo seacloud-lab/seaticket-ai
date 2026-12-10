@@ -7,8 +7,9 @@ from seaqa_ai import config
 from seaqa_ai.db import init_db_session_class
 from seaqa_ai.db.models import ProjectConnection, PortalChatMessages, ChatMessages
 from seaqa_ai.utils import uuid_str_to_32_chars, remove_reference_markers, remove_sources_content_and_snippets, get_answer_and_sources
-from seaqa_ai.utils.constants import ConnectionType, LLMCallPurpose
+from seaqa_ai.utils.constants import AIScenario, ConnectionType, LLMCallPurpose
 from seaqa_ai.utils.llm_api import get_responses_client_by_model_id, STREAM_TEXT_DELTA, STREAM_REASONING_DELTA, STREAM_COMPLETED
+from seaqa_ai.utils.llm_api.usage import sum_credit_used
 from seaqa_ai.utils.sse import SSE
 from seaqa_ai.utils.record import ensure_record_context
 from seaqa_ai.utils.tools import OpenAIToolExecutor, SEARCH_TOOL_NAMES
@@ -45,6 +46,22 @@ class BasicChat(object):
         self.load_extra_skill_tool = LoadExtraSkill()
 
     def _prepare_chat_memory(self, system_prompts, session_uuid, context):
+        history_messages = context.get('history_messages')
+        if isinstance(history_messages, list) and history_messages:
+            memory = ChatMemory(system_prompts)
+            valid_history = [
+                {'role': item.get('role'), 'content': item.get('content')}
+                for item in history_messages
+                if isinstance(item, dict)
+                and item.get('role') in ('user', 'assistant')
+                and isinstance(item.get('content'), str)
+                and item.get('content').strip()
+            ]
+            if config.CONTEXT_WINDOW_LIMIT and config.CONTEXT_WINDOW_LIMIT > 0:
+                valid_history = valid_history[-config.CONTEXT_WINDOW_LIMIT:]
+            for item in valid_history:
+                memory += item
+            return memory
         if session_uuid and not config.DISABLE_CONTEXT:
             try:
                 message_model = PortalChatMessages if context.get('is_external_portal') else ChatMessages
@@ -179,6 +196,16 @@ class SyncChat(BasicChat):
 
         current_step = 0
         has_inserter_max_step_prompt = False
+        # Track token usage and credit directly in SyncChat so evaluation telemetry works
+        # even when THOUGHT_PROCESS_ENABLED is False (the default).
+        eval_token_usage = {
+            'input_tokens': 0,
+            'cached_tokens': 0,
+            'output_tokens': 0,
+            'total_tokens': 0,
+            'credit_used': 0,
+        }
+        eval_usage_complete = True
         while current_step < config.MAX_STEPS:
             current_step += 1
             self._register_tools(tool_executor, context)
@@ -201,6 +228,30 @@ class SyncChat(BasicChat):
                         **completion_kwargs
                     )
                     response_token_usage = result.usage
+                    has_usage = isinstance(response_token_usage, dict) and (
+                        response_token_usage.get('input_tokens') is not None
+                        and response_token_usage.get('output_tokens') is not None
+                    )
+                    if has_usage:
+                        input_tokens = int(response_token_usage['input_tokens'])
+                        output_tokens = int(response_token_usage['output_tokens'])
+                        total_tokens = (
+                            int(response_token_usage['total_tokens'])
+                            if response_token_usage.get('total_tokens') is not None
+                            else input_tokens + output_tokens
+                        )
+                        step_usage = {
+                            'input_tokens': input_tokens,
+                            'cached_tokens': int(response_token_usage.get('cached_tokens') or 0),
+                            'output_tokens': output_tokens,
+                            'total_tokens': total_tokens,
+                        }
+                        step_usage['credit_used'] = llm_client.get_credit_used(step_usage)
+                        for key in ('input_tokens', 'cached_tokens', 'output_tokens', 'total_tokens'):
+                            eval_token_usage[key] += step_usage[key]
+                        eval_token_usage['credit_used'] = sum_credit_used(eval_token_usage, step_usage)
+                    else:
+                        eval_usage_complete = False
                     llm_message = result
                     if llm_message.tool_calls and current_step >= config.MAX_STEPS:
                         time_usage = time.time() - time_begin
@@ -284,11 +335,37 @@ class SyncChat(BasicChat):
                 answer, sources = get_answer_and_sources(context.get('reference_pool'), content)
                 answer, sources = self._apply_portal_citation_policy(answer, sources, context)
 
-                return {
+                tp_details = tool_executor.thought_process.details
+                response_payload = {
                     'answer': answer,
-                    'thought_process': {} if context.get('is_external_portal') else tool_executor.thought_process.details,
-                    'sources': remove_sources_content_and_snippets(sources)
+                    # External portal responses intentionally omit thought_process so internal
+                    # prompts, tool traces, and non-public reasoning are never exposed to portal users.
+                    'thought_process': {} if context.get('is_external_portal') else tp_details,
+                    'sources': remove_sources_content_and_snippets(sources),
                 }
+                # For trusted evaluation requests (authenticated via internal JWT with scenario="evaluation"),
+                # attach minimal structured telemetry (read records, token usage, steps) separately from
+                # thought_process. Accumulating tokens/steps directly in SyncChat keeps telemetry available
+                # even when THOUGHT_PROCESS_ENABLED is False (default), without leaking thought_process to
+                # normal portal traffic.
+                if context.get('scenario') == AIScenario.EVALUATION.value:
+                    observations = context.get('record_observations')
+                    read_records = observations.reported_identities if observations is not None else []
+                    tool_usage = tool_executor.pop_token_usage()
+                    if eval_usage_complete:
+                        eval_token_usage['credit_used'] = sum_credit_used(eval_token_usage, tool_usage)
+                        for key in ('input_tokens', 'cached_tokens', 'output_tokens', 'total_tokens'):
+                            eval_token_usage[key] += tool_usage.get(key, 0)
+                        reported_usage = eval_token_usage
+                    else:
+                        reported_usage = None
+                    response_payload['eval_stats'] = {
+                        'model': getattr(llm_client, 'model', None) or model,
+                        'read_records': read_records,
+                        'token_usage': reported_usage,
+                        'steps': current_step,
+                    }
+                return response_payload
         raise AssertionError('Invalid AI responses led to unexpected steps.')
 
 class StreamingChat(BasicChat):
