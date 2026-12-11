@@ -184,6 +184,7 @@ class LLMCallPurpose(Enum):
     """Why a model is called; logged as `purpose=` on every LLM / embedding request."""
     CHAT_STEP = 'chat_step'
     AGENT_STEP = 'agent_step'
+    ROUTE_REGENERATION = 'route_regeneration'
     VALIDATE_CHAT_INPUT = 'validate_chat_input'
     GENERATE_CHAT_TITLE = 'generate_chat_title'
     GENERATE_TICKET = 'generate_ticket'
