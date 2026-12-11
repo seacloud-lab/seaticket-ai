@@ -281,6 +281,7 @@ def _needs_reanalysis(
             app.data_logger,
             MODEL_REASONING_TIER.LOW.value,
         )
+        client.timeout = 15
         response = client.completion(
             messages=[
                 {'role': 'system', 'content': _REANALYSIS_ROUTER_SYSTEM_PROMPT},
