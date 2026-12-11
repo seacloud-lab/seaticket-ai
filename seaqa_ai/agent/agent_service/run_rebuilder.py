@@ -123,10 +123,21 @@ def regenerate_agent_suggestions(
         error_message=run.get('error_message') or None,
         resume_from=resume_from,
     )
+    executed_phases = (
+        ('prelude', 'analysis') if resume_from == 'prelude'
+        else ('analysis',) if resume_from == 'analysis'
+        else ()
+    )
+    new_phase_outputs = {
+        phase: promoter.result[phase]
+        for phase in executed_phases
+        if isinstance(promoter.result.get(phase), dict)
+    }
     return {
         'suggestions': drafts.snapshot(),
         'removed_suggestion_ids': drafts.removed_ids(),
         'regeneration_report': promoter.result.get('regeneration') or '',
+        'phase_outputs': new_phase_outputs,
     }
 
 
