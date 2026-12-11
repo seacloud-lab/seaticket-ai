@@ -1,6 +1,7 @@
 """Rebuild an AgentTask and phase context from a persisted agent run."""
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -14,12 +15,37 @@ from seaqa_ai.utils.record.identity import identity_key
 from seaqa_ai.agent.utils.suggestion_drafts import SuggestionDraftStore
 from seaqa_ai.db.models import ProjectConnection
 from seaqa_ai.utils import parse_datetime, parse_json, uuid_str_to_32_chars
-from seaqa_ai.utils.constants import ConnectionType
-from seaqa_ai.utils.llm_api import get_responses_client_by_model_id
+from seaqa_ai.utils.constants import (
+    AIScenario,
+    ConnectionType,
+    LLMCallPurpose,
+    MODEL_REASONING_TIER,
+)
+from seaqa_ai.utils.llm_api import (
+    get_completion_client_by_model_tier,
+    get_responses_client_by_model_id,
+)
 from seaqa_ai.agent.agent_service.constants import LINKED_TICKET_TRACE_EVENT_TYPES
 
 
 logger = logging.getLogger(__name__)
+
+_REANALYSIS_ROUTER_SYSTEM_PROMPT = (
+    'You decide whether a user regeneration instruction requires re-running the '
+    'Analysis phase (which can search issues, tickets, and documents and read '
+    'records) before regenerating suggestions.\n'
+    'Return ONLY a JSON object: {"needs_reanalysis": true} or {"needs_reanalysis": false}.\n'
+    'Set needs_reanalysis to true when the instruction asks to search, find, look up, '
+    'verify, or check external records/documentation/similar tickets/known issues, '
+    'or requests an action that requires evidence not present in the existing analysis '
+    '(for example, linking to an existing ticket when no verified related_ticket is '
+    'available).\n'
+    'Set needs_reanalysis to false when the instruction only edits, rewrites, '
+    'translates, shortens, changes tone/format, modifies fields (such as title, '
+    'priority, labels, type), removes suggestions, or can be satisfied directly from '
+    'the existing analysis and current suggestions.\n'
+    'When uncertain, prefer true.'
+)
 
 
 def regenerate_agent_suggestions(
@@ -83,10 +109,19 @@ def regenerate_agent_suggestions(
     )
     phase_outputs = restore_phase_outputs(promoter, phase_actions)
     promoter.result.update(phase_outputs)
+    resume_from = _resume_from(phase_outputs)
+    if resume_from == 'regeneration' and _needs_reanalysis(
+        app,
+        user_instruction=user_instruction,
+        analysis_output=phase_outputs.get('analysis') or {},
+        current_suggestions=drafts.snapshot(),
+        context=context,
+    ):
+        resume_from = 'analysis'
     promoter.start_regeneration(
         user_instruction,
         error_message=run.get('error_message') or None,
-        resume_from=_resume_from(phase_outputs),
+        resume_from=resume_from,
     )
     return {
         'suggestions': drafts.snapshot(),
@@ -194,6 +229,75 @@ def _resume_from(phase_outputs) -> str:
     if 'prelude' in phase_outputs:
         return 'analysis'
     return 'prelude'
+
+
+def _needs_reanalysis(
+    app,
+    *,
+    user_instruction,
+    analysis_output,
+    current_suggestions,
+    context,
+) -> bool:
+    instruction = str(user_instruction or '').strip()
+    if not instruction:
+        return False
+
+    analysis_summary = {
+        'analysis_report': str(analysis_output.get('analysis_report') or '')[:2000],
+        'recommended_actions': analysis_output.get('recommended_actions'),
+        'related_ticket': analysis_output.get('related_ticket'),
+        'skip_handling': analysis_output.get('skip_handling'),
+    }
+    suggestions_summary = [
+        {
+            'tool_name': item.get('tool_name'),
+            'status': item.get('status'),
+        }
+        for item in (current_suggestions or [])
+        if isinstance(item, dict)
+    ]
+    user_payload = json.dumps(
+        {
+            'user_instruction': instruction,
+            'existing_analysis': analysis_summary,
+            'current_suggestions': suggestions_summary,
+        },
+        ensure_ascii=False,
+    )
+    try:
+        client = get_completion_client_by_model_tier(
+            app.data_logger,
+            MODEL_REASONING_TIER.LOW.value,
+        )
+        response = client.completion(
+            messages=[
+                {'role': 'system', 'content': _REANALYSIS_ROUTER_SYSTEM_PROMPT},
+                {'role': 'user', 'content': user_payload},
+            ],
+            response_format={'type': 'json_object'},
+            purpose=LLMCallPurpose.ROUTE_REGENERATION,
+            context={
+                'scenario': AIScenario.AGENT.value,
+                'project_uuid': context.get('project_uuid'),
+                'run_id': context.get('run_id'),
+            },
+        )
+        content = response.choices[0].message.content if response.choices else ''
+        parsed = parse_json(content)
+        if isinstance(parsed, dict) and isinstance(parsed.get('needs_reanalysis'), bool):
+            return parsed['needs_reanalysis']
+        logger.warning(
+            'Unexpected reanalysis router output %r; defaulting to re-analysis.',
+            content,
+        )
+        return True
+    except Exception:
+        logger.warning(
+            'Failed to classify whether regeneration needs re-analysis; defaulting to re-analysis.',
+            exc_info=True,
+        )
+        return True
 
 
 def _completed_phase_outputs(phase_actions) -> dict:

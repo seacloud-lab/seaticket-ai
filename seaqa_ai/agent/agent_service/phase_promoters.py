@@ -313,9 +313,9 @@ class AgentPhasePromoter:
     ):
         if resume_from == 'prelude':
             self._start_prelude()
-            self._start_analysis()
+            self._start_analysis(user_instruction=user_instruction)
         elif resume_from == 'analysis':
-            self._start_analysis()
+            self._start_analysis(user_instruction=user_instruction)
         self._start_regeneration(user_instruction, error_message)
 
     def _start_prelude(self):
@@ -338,7 +338,7 @@ class AgentPhasePromoter:
         )
         self.result['prelude'] = prelude_output
 
-    def _start_analysis(self):
+    def _start_analysis(self, user_instruction=None):
         prelude_output = self.result.get('prelude', {})
         event_related_records = prelude_output.get('event_related_records', [])
         # These records are already injected, so searches should exclude them.
@@ -357,6 +357,9 @@ class AgentPhasePromoter:
             reference_pool.exclude(self.context['linked_ticket_identity'])
 
         message_input, records_input = self._build_event_inputs()
+        instruction = str(user_instruction or '').strip()
+        if instruction:
+            message_input['user_instruction'] = instruction
         message_input.update(self._declared_additional_output('prelude', prelude_output))
 
         analysis_output = self._engage_phase(
