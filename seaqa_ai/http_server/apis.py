@@ -671,12 +671,12 @@ def eval_search_api():
 
 @flask_app.route('/internal/eval/run-agent', methods=['POST'])
 def internal_eval_run_agent():
-    """Synchronous dry-run Agent execution endpoint for offline evaluation."""
+    """Synchronous Agent execution endpoint for offline evaluation."""
     if not check_auth_token(request):
         return {'error_msg': 'Permission denied.'}, 403
     import uuid
     from datetime import datetime, timezone
-    from seaqa_ai.agent.agent_service import AgentService, MissingRequiredLinkedTicket
+    from seaqa_ai.agent.agent_service import AgentService
     from seaqa_ai.agent.models import AgentEvent, AgentTask
 
     data = request.get_json() or {}
@@ -686,7 +686,6 @@ def internal_eval_run_agent():
     record_id = data.get('record_id')
     event = data.get('event')
     model_override = data.get('model') or None
-    skip_record_hashes = data.get('skip_record_hashes') or []
     skip_records = data.get('skip_records') or []
     scenario = data.get('scenario') or AIScenario.EVALUATION.value
 
@@ -733,16 +732,14 @@ def internal_eval_run_agent():
         created_at=now_utc,
     )
     try:
-        result = AgentService(flask_app.app, project).run_eval(
+        result = AgentService(flask_app.app, project).run(
             task,
             model_override=model_override,
-            skip_record_hashes=skip_record_hashes,
             skip_records=skip_records,
             scenario=scenario,
+            trigger_auto_actions=False,
         )
         return result, 200
-    except MissingRequiredLinkedTicket as e:
-        return {'status': 'skipped', 'reason': 'missing_required_linked_ticket', 'error_msg': str(e)}, 200
     except Exception as e:
         logger.exception(e)
         return {'error_msg': str(e)}, 500
