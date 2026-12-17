@@ -41,7 +41,7 @@ class AgentService:
         model_override=None,
         skip_records=None,
         scenario=None,
-        trigger_auto_actions=False,
+        trigger_auto_actions=True,
     ) -> dict:
         run_id = None
         tracer = None
