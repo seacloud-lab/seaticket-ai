@@ -342,12 +342,14 @@ class AgentPhasePromoter:
         prelude_output = self.result.get('prelude', {})
         event_related_records = prelude_output.get('event_related_records', [])
         # These records are already injected, so searches should exclude them.
-        self.context['skip_search_record_hashes'] = [
+        existing_skips = list(self.context.get('skip_search_record_hashes') or [])
+        event_skips = [
             record_key(
                 record['source_type'], record['connection_id'], record['record_id'],
             )
             for record in event_related_records
         ]
+        self.context['skip_search_record_hashes'] = list(dict.fromkeys(existing_skips + event_skips))
 
         # Exclude primary self-identities (triggering record and owner ticket)
         # from citations while leaving sibling records in PreStep 3 citable.

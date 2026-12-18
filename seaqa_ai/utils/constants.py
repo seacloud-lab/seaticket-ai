@@ -174,6 +174,7 @@ class AIScenario(Enum):
     SEARCH = 'search'
     RECORD_GENERATION = 'record-generation'
     ANALYSIS = 'analysis'
+    EVALUATION = 'evaluation'
     UNKNOWN = 'unknown'
 
     @classmethod

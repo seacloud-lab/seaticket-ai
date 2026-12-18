@@ -48,6 +48,9 @@ class RecordObservationTracker:
         # Maps record_key -> {observation_scope: reference_label | None}
         # e.g. {'ticket-ticket-100': {'scope_prelude': None, 'scope_analysis': '<reference_2>'}}
         self._scopes_by_record: dict[str, dict[str, str | None]] = {}
+        # Preserves insertion order of successfully reported record identities
+        # so evaluation stats can report which documents were actually read.
+        self._identities_by_key: dict[str, dict] = {}
 
     def in_scope(self, identity: dict, scope: str) -> bool:
         """Return True if this record's content was already provided in ``scope``."""
@@ -68,6 +71,11 @@ class RecordObservationTracker:
         """Total number of distinct records reported across all scopes (used for slot budget)."""
         return len(self._scopes_by_record)
 
+    @property
+    def reported_identities(self) -> list[dict]:
+        """Distinct record identities whose content was successfully provided."""
+        return [dict(identity) for identity in self._identities_by_key.values()]
+
     def mark_reported(self, identity: dict, scope: str, reference_label: str | None = None) -> str | None:
         """Record that ``identity`` was provided in ``scope`` and commit its budget slot.
 
@@ -75,6 +83,7 @@ class RecordObservationTracker:
         the existing citation label for that scope is preserved.
         """
         key = record_key(**identity)
+        self._identities_by_key.setdefault(key, dict(identity))
         scope_refs = self._scopes_by_record.setdefault(key, {})
         if reference_label is not None or scope not in scope_refs:
             scope_refs[scope] = reference_label

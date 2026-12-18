@@ -10,10 +10,12 @@ from seaqa_ai.agent.agent_service.constants import (
 )
 from seaqa_ai.agent.agent_service.phase_promoters import AgentPhasePromoter
 from seaqa_ai.utils.record import read_record
+from seaqa_ai.utils.record.identity import record_key
 from seaqa_ai.agent.utils.react.tracer import AgentReACTTracer
 from seaqa_ai.seadb_models import SchemaTables
 from seaqa_ai.utils import now_iso
 from seaqa_ai.utils.constants import LANGUAGE
+from seaqa_ai.config import LLM_MODEL_ID_MODELS_MAP
 from seaqa_ai.utils.llm_api import get_responses_client_by_model_id
 
 
@@ -32,12 +34,41 @@ class AgentService:
         self.project = project
 
     ##### Agent running #####
-    def run(self, task: AgentTask) -> dict:
+    def run(
+        self,
+        task: AgentTask,
+        *,
+        model_override=None,
+        skip_records=None,
+        scenario=None,
+        trigger_auto_actions=True,
+    ) -> dict:
         run_id = None
         tracer = None
         traces_flushed = False
         try:
             context = self._build_context(task)
+            if scenario is not None:
+                context['scenario'] = scenario
+            if self.project.get('org_id') is not None and 'org_id' not in context:
+                context['org_id'] = self.project.get('org_id')
+
+            # AgentPhasePromoter._start_analysis() automatically excludes the
+            # triggering record itself (e.g. a temporary truncated copy with
+            # _pk=999) from search results, but cannot know about the original
+            # full historical record already indexed in the sandbox corpus under
+            # a different _pk (e.g. _pk=100, containing later human replies), or
+            # other downstream records created after the event (such as a linked
+            # ticket or KB article derived from it). `skip_records` accepts a
+            # list so evaluation callers can exclude all such records at once to
+            # prevent answer leakage during replay.
+            skips = [
+                record_key(rec['source_type'], rec.get('connection_id'), int(rec['record_id']))
+                for rec in (skip_records or [])
+                if isinstance(rec, dict) and rec.get('source_type') and rec.get('record_id') is not None
+            ]
+            if skips:
+                context['skip_search_record_hashes'] = list(dict.fromkeys(skips))
 
             trigger_record = read_record(
                 source_type=task.trigger_event.source_type,
@@ -72,12 +103,20 @@ class AgentService:
             if not isinstance(ticket_rules, str) or trace_context.get('source_type') != 'ticket':
                 ticket_rules = ''
 
+            if model_override and model_override not in LLM_MODEL_ID_MODELS_MAP:
+                raise ValueError(
+                    f'Unknown model override {model_override!r}. '
+                    f'Available models: {sorted(LLM_MODEL_ID_MODELS_MAP.keys())}'
+                )
+
+            effective_model = model_override or agent_settings.get('model')
             responses_client = get_responses_client_by_model_id(
                 self.app.data_logger,
-                agent_settings.get('model'),
+                effective_model,
             )
+            resolved_model = getattr(responses_client, 'model_id', None) or effective_model
 
-            AgentPhasePromoter(
+            promoter = AgentPhasePromoter(
                 self.app,
                 task,
                 responses_client,
@@ -85,7 +124,8 @@ class AgentService:
                 context,
                 project_prompt=settings.get('prompt', ''),
                 ticket_rules=ticket_rules,
-            ).start()
+            )
+            promoter.start()
 
             flush_result = tracer.flush()
             if not flush_result.get('succeeded'):
@@ -98,15 +138,23 @@ class AgentService:
                 status='completed',
                 suggestions_status=flush_result.get('suggestions_status', 'none'),
             )
-            pending_suggestion_action_ids = flush_result.get('pending_suggestion_action_ids', [])
-            threading.Thread(
-                target=self._trigger_auto_actions,
-                args=(task.project_uuid, pending_suggestion_action_ids),
-                name='agent_auto_actions',
-                daemon=True,
-            ).start()
+            if trigger_auto_actions:
+                pending_suggestion_action_ids = flush_result.get('pending_suggestion_action_ids', [])
+                threading.Thread(
+                    target=self._trigger_auto_actions,
+                    args=(task.project_uuid, pending_suggestion_action_ids),
+                    name='agent_auto_actions',
+                    daemon=True,
+                ).start()
 
-        except MissingRequiredLinkedTicket:
+            return {
+                'status': 'completed',
+                'run_id': run_id,
+                'model': resolved_model,
+                'phases': promoter.result,
+            }
+
+        except MissingRequiredLinkedTicket as error:
             logger.warning(
                 'Skipping agent task without required linked ticket: '
                 'task_id=%s trigger=%s:%s event_type=%s',
@@ -115,6 +163,11 @@ class AgentService:
                 task.trigger_event.record_id,
                 task.trigger_event.event_type,
             )
+            return {
+                'status': 'skipped',
+                'reason': 'missing_required_linked_ticket',
+                'error_msg': str(error),
+            }
         except Exception as error:
             if run_id is not None:
                 self._finalize_run_record(
