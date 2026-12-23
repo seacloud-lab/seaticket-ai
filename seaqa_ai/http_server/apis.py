@@ -121,6 +121,7 @@ def get_ai_reply():
             if isinstance(attachment, dict) and attachment.get('record_id') is not None
         ],
         'scenario': scenario,
+        'stream_error_events': data.get('stream_error_events') is True,
     }
     if not is_external_portal:
         username = data.get('username')
