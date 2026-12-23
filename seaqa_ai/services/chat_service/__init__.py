@@ -620,6 +620,10 @@ class StreamingChat(BasicChat):
                     break
         except Exception as e:
             logger.exception(f'Streaming run AI failure: {e}')
+            if context.get('stream_error_events'):
+                yield SSE.error('upstream_unavailable')
+                yield SSE.done()
+                return
             error_msg = repr(e)
             try:
                 thought_process = {} if context.get('is_external_portal') else tool_executor.thought_process.details
