@@ -1,7 +1,6 @@
 """Rebuild an AgentTask and phase context from a persisted agent run."""
 from __future__ import annotations
 
-import json
 import logging
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -22,7 +21,7 @@ from seaqa_ai.utils.constants import (
     MODEL_REASONING_TIER,
 )
 from seaqa_ai.utils.llm_api import (
-    get_completion_client_by_model_tier,
+    decide_bool,
     get_responses_client_by_model_id,
 )
 from seaqa_ai.agent.agent_service.constants import LINKED_TICKET_TRACE_EVENT_TYPES
@@ -30,17 +29,16 @@ from seaqa_ai.agent.agent_service.constants import LINKED_TICKET_TRACE_EVENT_TYP
 
 logger = logging.getLogger(__name__)
 
-_REANALYSIS_ROUTER_SYSTEM_PROMPT = (
-    'You decide whether a user regeneration instruction requires re-running the '
+_REANALYSIS_ROUTER_INSTRUCTION = (
+    'Decide whether a user regeneration instruction requires re-running the '
     'Analysis phase (which can search issues, tickets, and documents and read '
     'records) before regenerating suggestions.\n'
-    'Return ONLY a JSON object: {"needs_reanalysis": true} or {"needs_reanalysis": false}.\n'
-    'Set needs_reanalysis to true when the instruction asks to search, find, look up, '
+    'Return true when the instruction asks to search, find, look up, '
     'verify, or check external records/documentation/similar tickets/known issues, '
     'or requests an action that requires evidence not present in the existing analysis '
     '(for example, linking to an existing ticket when no verified related_ticket is '
     'available).\n'
-    'Set needs_reanalysis to false when the instruction only edits, rewrites, '
+    'Return false when the instruction only edits, rewrites, '
     'translates, shortens, changes tone/format, modifies fields (such as title, '
     'priority, labels, type), removes suggestions, or can be satisfied directly from '
     'the existing analysis and current suggestions.\n'
@@ -268,48 +266,24 @@ def _needs_reanalysis(
         for item in (current_suggestions or [])
         if isinstance(item, dict)
     ]
-    user_payload = json.dumps(
-        {
+    return decide_bool(
+        app.data_logger,
+        instruction=_REANALYSIS_ROUTER_INSTRUCTION,
+        payload={
             'user_instruction': instruction,
             'existing_analysis': analysis_summary,
             'current_suggestions': suggestions_summary,
         },
-        ensure_ascii=False,
+        default=True,
+        timeout=15,
+        tier=MODEL_REASONING_TIER.LOW.value,
+        purpose=LLMCallPurpose.ROUTE_REGENERATION,
+        context={
+            'scenario': AIScenario.AGENT.value,
+            'project_uuid': context.get('project_uuid'),
+            'run_id': context.get('run_id'),
+        },
     )
-    try:
-        client = get_completion_client_by_model_tier(
-            app.data_logger,
-            MODEL_REASONING_TIER.LOW.value,
-        )
-        client.timeout = 15
-        response = client.completion(
-            messages=[
-                {'role': 'system', 'content': _REANALYSIS_ROUTER_SYSTEM_PROMPT},
-                {'role': 'user', 'content': user_payload},
-            ],
-            response_format={'type': 'json_object'},
-            purpose=LLMCallPurpose.ROUTE_REGENERATION,
-            context={
-                'scenario': AIScenario.AGENT.value,
-                'project_uuid': context.get('project_uuid'),
-                'run_id': context.get('run_id'),
-            },
-        )
-        content = response.choices[0].message.content if response.choices else ''
-        parsed = parse_json(content)
-        if isinstance(parsed, dict) and isinstance(parsed.get('needs_reanalysis'), bool):
-            return parsed['needs_reanalysis']
-        logger.warning(
-            'Unexpected reanalysis router output %r; defaulting to re-analysis.',
-            content,
-        )
-        return True
-    except Exception:
-        logger.warning(
-            'Failed to classify whether regeneration needs re-analysis; defaulting to re-analysis.',
-            exc_info=True,
-        )
-        return True
 
 
 def _completed_phase_outputs(phase_actions) -> dict:
