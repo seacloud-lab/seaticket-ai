@@ -9,42 +9,18 @@ from seaqa_ai.agent.agent_service.phase_promoters import AgentPhasePromoter, _Re
 from seaqa_ai.agent.models import AgentEvent, AgentTask
 from seaqa_ai.agent.models.phase import AgentPhaseSpec
 from seaqa_ai.agent.tasks_manager.constants import AGENT_TASK_SCHEMA_VERSION
+from seaqa_ai.agent.utils.ai_service import AgentAIService
 from seaqa_ai.utils.record import read_record
 from seaqa_ai.utils.record.identity import identity_key
 from seaqa_ai.agent.utils.suggestion_drafts import SuggestionDraftStore
 from seaqa_ai.db.models import ProjectConnection
 from seaqa_ai.utils import parse_datetime, parse_json, uuid_str_to_32_chars
-from seaqa_ai.utils.constants import (
-    AIScenario,
-    ConnectionType,
-    LLMCallPurpose,
-    MODEL_REASONING_TIER,
-)
-from seaqa_ai.utils.llm_api import (
-    decide_bool,
-    get_responses_client_by_model_id,
-)
+from seaqa_ai.utils.constants import ConnectionType
+from seaqa_ai.utils.llm_api import get_responses_client_by_model_id
 from seaqa_ai.agent.agent_service.constants import LINKED_TICKET_TRACE_EVENT_TYPES
 
 
 logger = logging.getLogger(__name__)
-
-_REANALYSIS_ROUTER_INSTRUCTION = (
-    'Decide whether a user regeneration instruction requires re-running the '
-    'Analysis phase (which can search issues, tickets, and documents and read '
-    'records) before regenerating suggestions.\n'
-    'Return true when the instruction asks to search, find, look up, '
-    'verify, or check external records/documentation/similar tickets/known issues, '
-    'or requests an action that requires evidence not present in the existing analysis '
-    '(for example, linking to an existing ticket when no verified related_ticket is '
-    'available).\n'
-    'Return false when the instruction only edits, rewrites, '
-    'translates, shortens, changes tone/format, modifies fields (such as title, '
-    'priority, labels, type), removes suggestions, or can be satisfied directly from '
-    'the existing analysis and current suggestions.\n'
-    'When uncertain, prefer true.'
-)
-
 
 def regenerate_agent_suggestions(
     app,
@@ -108,8 +84,7 @@ def regenerate_agent_suggestions(
     phase_outputs = restore_phase_outputs(promoter, phase_actions)
     promoter.result.update(phase_outputs)
     resume_from = _resume_from(phase_outputs)
-    if resume_from == 'regeneration' and _needs_reanalysis(
-        app,
+    if resume_from == 'regeneration' and AgentAIService(app.data_logger).needs_reanalysis(
         user_instruction=user_instruction,
         analysis_output=phase_outputs.get('analysis') or {},
         current_suggestions=drafts.snapshot(),
@@ -238,52 +213,6 @@ def _resume_from(phase_outputs) -> str:
     if 'prelude' in phase_outputs:
         return 'analysis'
     return 'prelude'
-
-
-def _needs_reanalysis(
-    app,
-    *,
-    user_instruction,
-    analysis_output,
-    current_suggestions,
-    context,
-) -> bool:
-    instruction = str(user_instruction or '').strip()
-    if not instruction:
-        return False
-
-    analysis_summary = {
-        'analysis_report': str(analysis_output.get('analysis_report') or '')[:2000],
-        'recommended_actions': analysis_output.get('recommended_actions'),
-        'related_ticket': analysis_output.get('related_ticket'),
-        'skip_handling': analysis_output.get('skip_handling'),
-    }
-    suggestions_summary = [
-        {
-            'tool_name': item.get('tool_name'),
-            'status': item.get('status'),
-        }
-        for item in (current_suggestions or [])
-        if isinstance(item, dict)
-    ]
-    return decide_bool(
-        app.data_logger,
-        instruction=_REANALYSIS_ROUTER_INSTRUCTION,
-        payload={
-            'user_instruction': instruction,
-            'existing_analysis': analysis_summary,
-            'current_suggestions': suggestions_summary,
-        },
-        default=True,
-        timeout=15,
-        tier=MODEL_REASONING_TIER.LOW.value,
-        purpose=LLMCallPurpose.ROUTE_REGENERATION,
-        context={
-            'scenario': AIScenario.AGENT.value,
-            'project_uuid': context.get('project_uuid'),
-            'run_id': context.get('run_id'),
-        },
-    )
 
 
 def _completed_phase_outputs(phase_actions) -> dict:

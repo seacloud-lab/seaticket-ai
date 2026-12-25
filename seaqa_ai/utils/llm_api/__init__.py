@@ -135,4 +135,6 @@ def get_responses_client_by_model_id(data_logger, model_id):
     return ResponsesAPI(data_logger, model_config.get('model'), model_config.get('type', 'openai'), model_config.get('url'), model_config.get('key'))
 
 
-from seaqa_ai.utils.llm_api.decision import decide_bool
+def get_decision_client(data_logger, tier):
+    """Return the API backend name and client for a decision service."""
+    return 'completion', get_completion_client_by_model_tier(data_logger, tier)

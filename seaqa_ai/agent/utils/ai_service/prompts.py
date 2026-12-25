@@ -1,0 +1,15 @@
+REANALYSIS_CHECK_PROMPT = (
+    'Decide whether a user regeneration instruction requires re-running the '
+    'Analysis phase (which can search issues, tickets, and documents and read '
+    'records) before regenerating suggestions.\n'
+    'Return true when the instruction asks to search, find, look up, '
+    'verify, or check external records/documentation/similar tickets/known issues, '
+    'or requests an action that requires evidence not present in the existing analysis '
+    '(for example, linking to an existing ticket when no verified related_ticket is '
+    'available).\n'
+    'Return false when the instruction only edits, rewrites, '
+    'translates, shortens, changes tone/format, modifies fields (such as title, '
+    'priority, labels, type), removes suggestions, or can be satisfied directly from '
+    'the existing analysis and current suggestions.\n'
+    'When uncertain, prefer true.'
+)
