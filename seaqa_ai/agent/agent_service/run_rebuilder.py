@@ -9,6 +9,7 @@ from seaqa_ai.agent.agent_service.phase_promoters import AgentPhasePromoter, _Re
 from seaqa_ai.agent.models import AgentEvent, AgentTask
 from seaqa_ai.agent.models.phase import AgentPhaseSpec
 from seaqa_ai.agent.tasks_manager.constants import AGENT_TASK_SCHEMA_VERSION
+from seaqa_ai.agent.utils.ai_service import AgentAIService
 from seaqa_ai.utils.record import read_record
 from seaqa_ai.utils.record.identity import identity_key
 from seaqa_ai.agent.utils.suggestion_drafts import SuggestionDraftStore
@@ -20,7 +21,6 @@ from seaqa_ai.agent.agent_service.constants import LINKED_TICKET_TRACE_EVENT_TYP
 
 
 logger = logging.getLogger(__name__)
-
 
 def regenerate_agent_suggestions(
     app,
@@ -83,15 +83,34 @@ def regenerate_agent_suggestions(
     )
     phase_outputs = restore_phase_outputs(promoter, phase_actions)
     promoter.result.update(phase_outputs)
+    resume_from = _resume_from(phase_outputs)
+    if resume_from == 'regeneration' and AgentAIService(app.data_logger).needs_reanalysis(
+        user_instruction=user_instruction,
+        analysis_output=phase_outputs.get('analysis') or {},
+        current_suggestions=drafts.snapshot(),
+        context=context,
+    ):
+        resume_from = 'analysis'
     promoter.start_regeneration(
         user_instruction,
         error_message=run.get('error_message') or None,
-        resume_from=_resume_from(phase_outputs),
+        resume_from=resume_from,
     )
+    executed_phases = (
+        ('prelude', 'analysis') if resume_from == 'prelude'
+        else ('analysis',) if resume_from == 'analysis'
+        else ()
+    )
+    new_phase_outputs = {
+        phase: promoter.result[phase]
+        for phase in executed_phases
+        if isinstance(promoter.result.get(phase), dict)
+    }
     return {
         'suggestions': drafts.snapshot(),
         'removed_suggestion_ids': drafts.removed_ids(),
         'regeneration_report': promoter.result.get('regeneration') or '',
+        'phase_outputs': new_phase_outputs,
     }
 
 

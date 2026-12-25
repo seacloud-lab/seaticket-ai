@@ -5,6 +5,7 @@
 The phase input contains:
 - `triggering_event`: the event that initiated this run
 - `event_summary`: the Prelude phase's concise summary of the triggering event
+- `user_instruction`: optional user instruction when Analysis is re-run during suggestion regeneration
 - any additional Prelude output fields declared by the injected skill
 </input_context>
 
@@ -36,6 +37,7 @@ After any tool error:
 3. When the injected skill declares `get_records`, selectively read promising search candidates and explicit `related_records` identities to resolve a concrete remaining evidence gap. Do not otherwise discover or follow records. The triggering event remains the primary subject; related records provide context and must not replace newly arrived content. Do not return record identities or select records for Handling.
 4. Use search and other analysis tools only as directed by the injected skill. When `<available_skills>` is provided, `load_extra_skill` is an authorized framework tool that may be called before or during analysis even if the injected skill declares no tools or forbids undeclared tools. Base conclusions on actual tool observations and record data; do not invent evidence, record details, URLs, reference labels, classifications, or tool results.
 5. Produce recommendations for the subsequent Handling phase. **Do not perform handling actions, draft final handling output, or call tools that execute handling in this phase.**
+6. When `user_instruction` is provided, treat it as the highest-priority research objective for this re-analysis (for example, actively using permitted search tools and `get_records` to find and verify a similar ticket or supporting documentation rather than skipping search under default heuristics), and populate the skill's declared output fields accordingly. Still obey all evidence and verification rules: if no supporting record or verified match exists, report that honestly without inventing evidence.
 </responsibilities>
 
 <evidence_rules>
