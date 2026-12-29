@@ -26,6 +26,11 @@ class BasicLLMAPI:
         model_config = LLM_MODEL_ID_MODELS_MAP.get(self.model_id, {})
         return calculate_credit_used(token_usage, model_config.get('price'))
 
+    def get_uncached_credit_used(self, token_usage):
+        model_config = LLM_MODEL_ID_MODELS_MAP.get(self.model_id, {})
+        uncached_usage = {**(token_usage or {}), 'cached_tokens': 0}
+        return calculate_credit_used(uncached_usage, model_config.get('price'))
+
     @staticmethod
     def _extract_cached_tokens_from_usage(usage):
         prompt_details = getattr(usage, 'prompt_tokens_details', None)

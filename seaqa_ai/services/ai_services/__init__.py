@@ -489,6 +489,7 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
                 'cached_tokens': BasicLLMAPI._extract_cached_tokens_from_usage(response.usage)
             }
             token_usage['credit_used'] = llm_client.get_credit_used(token_usage)
+            token_usage['uncached_credit_used'] = llm_client.get_uncached_credit_used(token_usage)
 
             response = response.choices[0].message.content
 
