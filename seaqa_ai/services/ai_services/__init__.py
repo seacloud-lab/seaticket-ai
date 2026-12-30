@@ -578,10 +578,9 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
                 'cached_tokens': 0
             }
 
-        # rank relevance
-        time_begin = time.time()
+        new_records = []
+        candidate_pairs = []
         if ordered_candidate_keys is not None:
-            new_records = []
             seen_ordered = set()
             for conn_key, rec_id in ordered_candidate_keys:
                 key = (conn_key, rec_id)
@@ -590,43 +589,63 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
                 conn_map = search_result.get(conn_key)
                 if conn_map and rec_id in conn_map:
                     seen_ordered.add(key)
+                    candidate_pairs.append(key)
                     new_records.append(conn_map[rec_id])
         else:
-            new_records = [
-                record
-                for record_id_record_map in search_result.values()
-                for record in record_id_record_map.values()
-            ]
-        ranked_record_id_connection_pairs, rerank_token_usage = self.rank_records_by_relevance(query, new_records, context, tool_name=tool_name)
-        ranked_record_id_connection_pairs = ranked_record_id_connection_pairs[:limit]
+            for conn_key, record_id_record_map in search_result.items():
+                for rec_id, record in record_id_record_map.items():
+                    candidate_pairs.append((conn_key, rec_id))
+                    new_records.append(record)
+
         search_result_after_ranked = {}
         ordered_pairs = []
-        seen_pairs = set()
-        for pair in ranked_record_id_connection_pairs:
-            after_unpack = pair.split(':')
-            if len(after_unpack) != 2:
-                continue
-            record_id, connection_id = after_unpack
-            try:
-                connection_id = int(connection_id)
-            except:
-                connection_id = connection_id
-            try:
-                record_id = int(record_id)
-            except:
-                logger.warning(f'Invalid record_id: {record_id}')
-            
-            conn_results = search_result.get(connection_id)
-            if conn_results and record_id in conn_results:
-                key = (connection_id, record_id)
-                if key not in seen_pairs:
-                    seen_pairs.add(key)
-                    ordered_pairs.append(key)
-                    search_result_after_ranked.setdefault(connection_id, {})[record_id] = conn_results[record_id]
 
-        time_end = time.time()
-        if isinstance(call_back, ChatCallBacker):
-            call_back('update_execution_detail', {'Rerank search records': f'time usage: {round(time_end - time_begin, 2)} s; tokens usage: {rerank_token_usage["total_tokens"]} (↑{rerank_token_usage["input_tokens"]} ↓{rerank_token_usage["output_tokens"]})'})
+        # Skip LLM rerank when mixed recall is already small enough to return as-is.
+        if len(new_records) <= 5:
+            rerank_token_usage = {
+                'input_tokens': 0,
+                'output_tokens': 0,
+                'total_tokens': 0,
+                'cached_tokens': 0
+            }
+            for connection_id, record_id in candidate_pairs[:limit]:
+                ordered_pairs.append((connection_id, record_id))
+                search_result_after_ranked.setdefault(connection_id, {})[record_id] = search_result[connection_id][record_id]
+            if isinstance(call_back, ChatCallBacker):
+                call_back('update_execution_detail', {
+                    'Rerank search records': f'skipped: mixed results {len(new_records)} <= 5',
+                })
+        else:
+            # rank relevance
+            time_begin = time.time()
+            ranked_record_id_connection_pairs, rerank_token_usage = self.rank_records_by_relevance(query, new_records, context, tool_name=tool_name)
+            ranked_record_id_connection_pairs = ranked_record_id_connection_pairs[:limit]
+            seen_pairs = set()
+            for pair in ranked_record_id_connection_pairs:
+                after_unpack = pair.split(':')
+                if len(after_unpack) != 2:
+                    continue
+                record_id, connection_id = after_unpack
+                try:
+                    connection_id = int(connection_id)
+                except:
+                    connection_id = connection_id
+                try:
+                    record_id = int(record_id)
+                except:
+                    logger.warning(f'Invalid record_id: {record_id}')
+                
+                conn_results = search_result.get(connection_id)
+                if conn_results and record_id in conn_results:
+                    key = (connection_id, record_id)
+                    if key not in seen_pairs:
+                        seen_pairs.add(key)
+                        ordered_pairs.append(key)
+                        search_result_after_ranked.setdefault(connection_id, {})[record_id] = conn_results[record_id]
+
+            time_end = time.time()
+            if isinstance(call_back, ChatCallBacker):
+                call_back('update_execution_detail', {'Rerank search records': f'time usage: {round(time_end - time_begin, 2)} s; tokens usage: {rerank_token_usage["total_tokens"]} (↑{rerank_token_usage["input_tokens"]} ↓{rerank_token_usage["output_tokens"]})'})
 
         if not search_result_after_ranked:
             return [], rerank_token_usage
