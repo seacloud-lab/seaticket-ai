@@ -39,7 +39,7 @@ class SeaQAIndexerAPI:
         results = resp_json.get('results', [])
         return results
     
-    def vector_search(self, query_vector, project_uuid, connection_ids=None, extra_sources=[], count=25):
+    def vector_search(self, query_vector, project_uuid, connection_ids=None, extra_sources=[], count=25, score_threshold=None):
         params = {
             'query_vector': query_vector,
             'project_uuid': project_uuid,
@@ -47,6 +47,8 @@ class SeaQAIndexerAPI:
             'extra_sources': extra_sources,
             'count': count,
         }
+        if score_threshold is not None:
+            params['score_threshold'] = float(score_threshold)
         payload = {'exp': int(time.time()) + 300, }
         token = jwt.encode(payload, self.secret_key, algorithm='HS256')
         headers = {"Authorization": "Token %s" % token}

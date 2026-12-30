@@ -489,6 +489,7 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
                 'cached_tokens': BasicLLMAPI._extract_cached_tokens_from_usage(response.usage)
             }
             token_usage['credit_used'] = llm_client.get_credit_used(token_usage)
+            token_usage['uncached_credit_used'] = llm_client.get_uncached_credit_used(token_usage)
 
             response = response.choices[0].message.content
 
@@ -518,7 +519,18 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
             logger.error(f"Error ranking related records: {e}")
             raise
 
-    def _rank_search_results(self, query, search_result, context, limit, project_uuid, connection_id_type_map, call_back=None, tool_name=None):
+    def _rank_search_results(
+        self,
+        query,
+        search_result,
+        context,
+        limit,
+        project_uuid,
+        connection_id_type_map,
+        call_back=None,
+        tool_name=None,
+        ordered_candidate_keys=None,
+    ):
         """
         search_results: a map of {
             'connection_id': {
@@ -533,6 +545,21 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
                 'total_tokens': 0,
                 'cached_tokens': 0
             }
+
+        if ordered_candidate_keys is not None:
+            filtered_search_result = {}
+            for conn_key, rec_id in ordered_candidate_keys:
+                conn_map = search_result.get(conn_key)
+                if conn_map and rec_id in conn_map:
+                    filtered_search_result.setdefault(conn_key, {})[rec_id] = conn_map[rec_id]
+            search_result = filtered_search_result
+            if not search_result:
+                return [], {
+                    'input_tokens': 0,
+                    'output_tokens': 0,
+                    'total_tokens': 0,
+                    'cached_tokens': 0
+                }
 
         # get rerank required data (title, ai_summary)
         time_begin = time.time()
@@ -553,11 +580,23 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
 
         # rank relevance
         time_begin = time.time()
-        new_records = [
-            record 
-            for record_id_record_map in search_result.values() 
-            for record in record_id_record_map.values()
-        ]
+        if ordered_candidate_keys is not None:
+            new_records = []
+            seen_ordered = set()
+            for conn_key, rec_id in ordered_candidate_keys:
+                key = (conn_key, rec_id)
+                if key in seen_ordered:
+                    continue
+                conn_map = search_result.get(conn_key)
+                if conn_map and rec_id in conn_map:
+                    seen_ordered.add(key)
+                    new_records.append(conn_map[rec_id])
+        else:
+            new_records = [
+                record
+                for record_id_record_map in search_result.values()
+                for record in record_id_record_map.values()
+            ]
         ranked_record_id_connection_pairs, rerank_token_usage = self.rank_records_by_relevance(query, new_records, context, tool_name=tool_name)
         ranked_record_id_connection_pairs = ranked_record_id_connection_pairs[:limit]
         search_result_after_ranked = {}
@@ -670,13 +709,157 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
 
         return ranked_records, rerank_token_usage
 
-    def search_with_trace(self, query, connections, extra_sources, context, limit=5, tool_name='eval_search'):
-        """Run the same hybrid search + LLM rerank pipeline as search(), returning raw recall and reranked stages."""
+    @staticmethod
+    def _normalize_stage_records(stage_records):
+        """Deduplicate a single retrieval stage's hits while preserving 1-based original rank."""
+        out = []
+        seen = set()
+        for item in stage_records or []:
+            if not isinstance(item, dict):
+                continue
+            st = item.get('type', '')
+            is_extra = ExtraSourceType.is_valid(st)
+            raw_cid = item.get('connection_id')
+            try:
+                cid = None if is_extra else int(raw_cid)
+            except (TypeError, ValueError):
+                cid = None if is_extra else raw_cid
+            raw_rid = item.get('_id')
+            try:
+                rid = int(raw_rid)
+            except (TypeError, ValueError):
+                rid = raw_rid
+            key = (st, cid, rid)
+            if key in seen:
+                continue
+            seen.add(key)
+            score_val = item.get('score')
+            try:
+                score_val = float(score_val) if score_val is not None else None
+            except (TypeError, ValueError):
+                score_val = None
+            out.append({
+                'source_type': st,
+                'connection_id': cid,
+                'record_id': rid,
+                'rank': len(out) + 1,
+                'score': score_val,
+                'title': item.get('title', ''),
+            })
+        return out
+
+    @staticmethod
+    def _fuse_stage_records(keyword_records, vector_records, fusion_mode='none', rrf_k=60, rerank_input_limit=None):
+        """Fuse deduplicated keyword & vector stage lists under none / round_robin / rrf."""
+        kw_by_key = {(r['source_type'], r['connection_id'], r['record_id']): r for r in keyword_records}
+        vec_by_key = {(r['source_type'], r['connection_id'], r['record_id']): r for r in vector_records}
+
+        def _entry(key, fusion_score=None):
+            kr = kw_by_key.get(key)
+            vr = vec_by_key.get(key)
+            base = kr or vr
+            stages = []
+            if kr is not None:
+                stages.append('keyword')
+            if vr is not None:
+                stages.append('vector')
+            scores = [x['score'] for x in (kr, vr) if x is not None and x.get('score') is not None]
+            return {
+                'source_type': base['source_type'],
+                'connection_id': base['connection_id'],
+                'record_id': base['record_id'],
+                'title': (kr or {}).get('title') or (vr or {}).get('title') or '',
+                'score': max(scores) if scores else None,
+                'fusion_score': round(fusion_score, 8) if fusion_score is not None else None,
+                'keyword_rank': kr['rank'] if kr else None,
+                'vector_rank': vr['rank'] if vr else None,
+                'stages': stages,
+            }
+
+        ordered_entries = []
+        if fusion_mode == 'rrf':
+            all_keys = list(dict.fromkeys(list(kw_by_key.keys()) + list(vec_by_key.keys())))
+            scored = []
+            for key in all_keys:
+                kr = kw_by_key.get(key)
+                vr = vec_by_key.get(key)
+                kw_rank = kr['rank'] if kr else None
+                vec_rank = vr['rank'] if vr else None
+                score = (1.0 / (rrf_k + kw_rank) if kw_rank else 0.0) + (
+                    1.0 / (rrf_k + vec_rank) if vec_rank else 0.0
+                )
+                hits = (1 if kw_rank else 0) + (1 if vec_rank else 0)
+                best_rank = min(r for r in (kw_rank, vec_rank) if r is not None)
+                scored.append((
+                    -score,
+                    -hits,
+                    best_rank,
+                    kw_rank if kw_rank is not None else 10**9,
+                    vec_rank if vec_rank is not None else 10**9,
+                    key,
+                    score,
+                ))
+            scored.sort(key=lambda t: t[:5])
+            ordered_entries = [_entry(t[5], fusion_score=t[6]) for t in scored]
+        elif fusion_mode == 'round_robin':
+            seen = set()
+            max_len = max(len(keyword_records), len(vector_records))
+            for i in range(max_len):
+                for stage_list in (keyword_records, vector_records):
+                    if i < len(stage_list):
+                        r = stage_list[i]
+                        key = (r['source_type'], r['connection_id'], r['record_id'])
+                        if key not in seen:
+                            seen.add(key)
+                            ordered_entries.append(_entry(key))
+        else:
+            seen = set()
+            for r in list(keyword_records) + list(vector_records):
+                key = (r['source_type'], r['connection_id'], r['record_id'])
+                if key not in seen:
+                    seen.add(key)
+                    ordered_entries.append(_entry(key))
+
+        if rerank_input_limit is not None and rerank_input_limit > 0:
+            ordered_entries = ordered_entries[:rerank_input_limit]
+        return ordered_entries
+
+    def search_with_trace(
+        self,
+        query,
+        connections,
+        extra_sources,
+        context,
+        limit=5,
+        tool_name='eval_search',
+        keyword_count=25,
+        vector_count=25,
+        score_threshold=None,
+        fusion_mode='none',
+        rrf_k=60,
+        rerank_input_limit=None,
+        skip_rerank=False,
+    ):
+        """Run the hybrid search + optional fusion + LLM rerank pipeline, returning stage traces."""
         token_fields = ('input_tokens', 'output_tokens', 'cached_tokens', 'total_tokens')
+        search_params = {
+            'keyword_count': keyword_count,
+            'vector_count': vector_count,
+            'score_threshold': score_threshold if score_threshold is not None else 0.5,
+            'fusion_mode': fusion_mode,
+            'rrf_k': rrf_k,
+            'rerank_input_limit': rerank_input_limit,
+            'skip_rerank': bool(skip_rerank),
+            'limit': limit,
+        }
         if limit <= 0:
             return {
+                'keyword_records': [],
+                'vector_records': [],
                 'raw_recalled_records': [],
+                'fused_records': [],
                 'reranked_records': [],
+                'search_params': search_params,
                 'embedding_token_usage': dict.fromkeys(token_fields, 0),
                 'rerank_token_usage': dict.fromkeys(token_fields, 0),
                 'token_usage': dict.fromkeys(token_fields, 0),
@@ -701,22 +884,45 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
         project_uuid = context['project_uuid']
 
         t0 = time.monotonic()
-        kw_records = self.app.seaqa_indexer_api.keyword_search(
-            query, project_uuid, connection_ids_str, extra_sources,
+        kw_records = (
+            self.app.seaqa_indexer_api.keyword_search(
+                query, project_uuid, connection_ids_str, extra_sources, count=keyword_count,
+            )
+            if keyword_count > 0
+            else []
         )
         search_results = search_records_to_map(kw_records, {}, skip_search_record_hashes)
         kw_ms = int((time.monotonic() - t0) * 1000)
 
         t1 = time.monotonic()
-        query_vector, embedding_usage = self.app.embedding_api.generate_with_usage(
-            query, context,
-            purpose=LLMCallPurpose.SEARCH_QUERY_EMBEDDING, log_fields={'tool': tool_name},
-        )
-        vec_records = self.app.seaqa_indexer_api.vector_search(
-            query_vector, project_uuid, connection_ids_str, extra_sources,
-        )
+        embedding_usage = dict.fromkeys(token_fields, 0)
+        if vector_count > 0:
+            query_vector, embedding_usage = self.app.embedding_api.generate_with_usage(
+                query, context,
+                purpose=LLMCallPurpose.SEARCH_QUERY_EMBEDDING, log_fields={'tool': tool_name},
+            )
+            vec_records = self.app.seaqa_indexer_api.vector_search(
+                query_vector,
+                project_uuid,
+                connection_ids_str,
+                extra_sources,
+                count=vector_count,
+                score_threshold=score_threshold,
+            )
+        else:
+            vec_records = []
         search_results = search_records_to_map(vec_records, search_results, skip_search_record_hashes)
         vec_ms = int((time.monotonic() - t1) * 1000)
+
+        keyword_trace = self._normalize_stage_records(kw_records)
+        vector_trace = self._normalize_stage_records(vec_records)
+        fused_records = self._fuse_stage_records(
+            keyword_trace,
+            vector_trace,
+            fusion_mode=fusion_mode,
+            rrf_k=rrf_k,
+            rerank_input_limit=rerank_input_limit,
+        )
 
         raw_meta_by_key = {}
         for stage_name, stage_records in (('keyword', kw_records), ('vector', vec_records)):
@@ -768,40 +974,75 @@ Summary: {query_record.get('ai_summary', 'N/A')}"""
                 })
         raw_recalled_records.sort(key=lambda r: float(r.get('score') or 0), reverse=True)
 
-        t2 = time.monotonic()
-        ranked_list, rerank_token_usage = self._rank_search_results(
-            query, search_results, context, limit,
-            uuid_str_to_32_chars(project_uuid), connection_id_type_map,
-            call_back=None, tool_name=tool_name,
-        )
-        rerank_ms = int((time.monotonic() - t2) * 1000)
+        if skip_rerank:
+            rerank_ms = 0
+            rerank_token_usage = dict.fromkeys(token_fields, 0)
+            reranked_records = [
+                {
+                    'source_type': r['source_type'],
+                    'connection_id': r['connection_id'],
+                    'record_id': r['record_id'],
+                    'title': r.get('title', ''),
+                    'ai_summary': '',
+                }
+                for r in fused_records[:limit]
+            ]
+        else:
+            use_ordered_keys = (fusion_mode != 'none') or (rerank_input_limit is not None)
+            ordered_candidate_keys = None
+            if use_ordered_keys:
+                ordered_candidate_keys = [
+                    (
+                        r['source_type'] if ExtraSourceType.is_valid(r['source_type']) else r['connection_id'],
+                        r['record_id'],
+                    )
+                    for r in fused_records
+                ]
+            t2 = time.monotonic()
+            ranked_list, rerank_token_usage = self._rank_search_results(
+                query,
+                search_results,
+                context,
+                limit,
+                uuid_str_to_32_chars(project_uuid),
+                connection_id_type_map,
+                call_back=None,
+                tool_name=tool_name,
+                ordered_candidate_keys=ordered_candidate_keys,
+            )
+            rerank_ms = int((time.monotonic() - t2) * 1000)
 
-        reranked_records = []
-        for rec in ranked_list:
-            source_type = rec.get('type', '')
-            is_extra = ExtraSourceType.is_valid(source_type)
-            reranked_records.append({
-                'source_type': source_type,
-                'connection_id': None if is_extra else rec.get('connection_id'),
-                'record_id': rec.get('_id'),
-                'title': rec.get('title', ''),
-                'ai_summary': rec.get('ai_summary', ''),
-            })
+            reranked_records = []
+            for rec in ranked_list:
+                source_type = rec.get('type', '')
+                is_extra = ExtraSourceType.is_valid(source_type)
+                reranked_records.append({
+                    'source_type': source_type,
+                    'connection_id': None if is_extra else rec.get('connection_id'),
+                    'record_id': rec.get('_id'),
+                    'title': rec.get('title', ''),
+                    'ai_summary': rec.get('ai_summary', ''),
+                })
 
         rerank_model = None
-        try:
-            rerank_client = get_completion_client_by_model_tier(
-                self.app.data_logger,
-                AI_UTILS_TIER.get('rerank_relevance', MODEL_REASONING_TIER.MEDIUM.value),
-            )
-            rerank_model = getattr(rerank_client, 'model', None)
-        except Exception:
-            rerank_model = None
+        if not skip_rerank:
+            try:
+                rerank_client = get_completion_client_by_model_tier(
+                    self.app.data_logger,
+                    AI_UTILS_TIER.get('rerank_relevance', MODEL_REASONING_TIER.MEDIUM.value),
+                )
+                rerank_model = getattr(rerank_client, 'model', None)
+            except Exception:
+                rerank_model = None
         embedding_model = getattr(self.app.embedding_api, 'model', None)
 
         return {
+            'keyword_records': keyword_trace,
+            'vector_records': vector_trace,
             'raw_recalled_records': raw_recalled_records,
+            'fused_records': fused_records,
             'reranked_records': reranked_records,
+            'search_params': search_params,
             'embedding_model': embedding_model,
             'rerank_model': rerank_model,
             'embedding_token_usage': embedding_usage or None,

@@ -608,6 +608,48 @@ def eval_search_api():
     except (TypeError, ValueError):
         limit = 5
 
+    try:
+        keyword_count = int(data.get('keyword_count', 25))
+    except (TypeError, ValueError):
+        return {'error_msg': 'keyword_count invalid.'}, 400
+    try:
+        vector_count = int(data.get('vector_count', 25))
+    except (TypeError, ValueError):
+        return {'error_msg': 'vector_count invalid.'}, 400
+    if keyword_count < 0 or vector_count < 0:
+        return {'error_msg': 'keyword_count and vector_count must be >= 0.'}, 400
+
+    raw_threshold = data.get('score_threshold')
+    score_threshold = None
+    if raw_threshold is not None:
+        try:
+            score_threshold = float(raw_threshold)
+        except (TypeError, ValueError):
+            return {'error_msg': 'score_threshold invalid.'}, 400
+
+    fusion_mode = str(data.get('fusion_mode') or 'none').strip().lower()
+    if fusion_mode not in ('none', 'round_robin', 'rrf'):
+        return {'error_msg': 'fusion_mode invalid.'}, 400
+
+    try:
+        rrf_k = int(data.get('rrf_k', 60))
+    except (TypeError, ValueError):
+        return {'error_msg': 'rrf_k invalid.'}, 400
+    if rrf_k <= 0:
+        return {'error_msg': 'rrf_k must be > 0.'}, 400
+
+    raw_rerank_limit = data.get('rerank_input_limit')
+    rerank_input_limit = None
+    if raw_rerank_limit is not None:
+        try:
+            rerank_input_limit = int(raw_rerank_limit)
+        except (TypeError, ValueError):
+            return {'error_msg': 'rerank_input_limit invalid.'}, 400
+        if rerank_input_limit <= 0:
+            return {'error_msg': 'rerank_input_limit must be > 0.'}, 400
+
+    skip_rerank = data.get('skip_rerank', False) is True
+
     if not query:
         return {'error_msg': 'query invalid.'}, 400
     if not project_uuid:
@@ -661,7 +703,18 @@ def eval_search_api():
     }
     try:
         result = flask_app.app.ai_services.search_with_trace(
-            query, connections, resolved_extra_sources, context, limit=limit,
+            query,
+            connections,
+            resolved_extra_sources,
+            context,
+            limit=limit,
+            keyword_count=keyword_count,
+            vector_count=vector_count,
+            score_threshold=score_threshold,
+            fusion_mode=fusion_mode,
+            rrf_k=rrf_k,
+            rerank_input_limit=rerank_input_limit,
+            skip_rerank=skip_rerank,
         )
         return result, 200
     except Exception as e:
